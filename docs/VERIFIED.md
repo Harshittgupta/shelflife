@@ -71,3 +71,144 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
 - **Tachi ($1,750 — $1,000 / $500 / $250):**
   - *Best Agentic App on Bitcoin with Tachi*: deploy Solidity smart contract on Tachi Bitcoin Signet, public repo + short demo video, contract addresses + links on `signet.tachibtcscan.com`, README autonomous/Tachi/offchain breakdown, and short security note.
   - Links: https://tachibtc.com/ | https://docs.tachibtc.com/evm | https://www.npmjs.com/org/tachibtc | https://faucet.tachibtc.com/signet | https://signet.tachibtcscan.com/
+
+
+---
+
+## 2. Hedera Escrow Primitives (SDK, Threshold Keys, Atomicity, Auto-Associations, Deletion)
+
+- **Question:** What JavaScript SDK package should be used, and how do 2-of-3 threshold keys (`KeyList`), multi-party atomic `TransferTransaction`, `maxAutomaticTokenAssociations`, and `AccountDeleteTransaction` work on Hedera?
+- **Answer:**
+  - **JavaScript SDK:** Official Hedera docs instruct new JS/TS code to import from `@hiero-ledger/sdk` (replacing `@hashgraph/sdk`).
+  - **2-of-3 Threshold keys:** `KeyList` accepts Ed25519 or ECDSA public keys and a threshold `N` of `M` (e.g., 2 of 3). Any transaction requiring the account's key fails with `INVALID_SIGNATURE` unless at least `N` keys sign.
+  - **Atomicity of `TransferTransaction`:** A single `TransferTransaction` can debit/credit HBAR and HTS fungible tokens across multiple accounts atomically (all legs succeed or none do; net HBAR adjustments must sum to zero, and every debited account's threshold key must sign).
+  - **`maxAutomaticTokenAssociations`:** Configurable on `AccountCreateTransaction` (and updatable later). `0` disables auto-association; a positive integer up to `5000` (or `-1` for unlimited auto-associations) lets the account automatically associate upon receiving HTS tokens like USDC without a separate `TokenAssociateTransaction`.
+  - **`AccountDeleteTransaction`:** Deletes an account and sends leftover HBAR to the beneficiary specified with `setTransferAccountId()`, signed by the deleted account's key (missing beneficiary causes `ACCOUNT_ID_DOES_NOT_EXIST`). Before deletion/dissociation, HTS token balances must be zero (`TRANSACTION_REQUIRES_ZERO_TOKEN_BALANCES`), so all USDC must be transferred out first.
+  - **Balance lookup deprecation:** `AccountBalanceQuery` stopped working in consensus node release `v0.77`; query balances via the Mirror Node REST API (`/api/v1/balances` or `/api/v1/accounts/{id}`).
+- **Source URLs:**
+  - https://docs.hedera.com/native/keys/threshold-key.md
+  - https://docs.hedera.com/native/keys/key-list.md
+  - https://docs.hedera.com/native/transactions/multisig.md
+  - https://docs.hedera.com/native/accounts/transfer.md
+  - https://docs.hedera.com/native/tokens/transfer.md
+  - https://docs.hedera.com/native/tokens/atomic-swaps.md
+  - https://docs.hedera.com/native/accounts/delete.md
+  - https://docs.hedera.com/learn/core-concepts/accounts/account-properties.md
+  - https://docs.hedera.com/native/tokens/get-balance.md
+- **Date checked:** 2026-12-05
+- **Confidence:** High
+
+---
+
+## 3. Testnet USDC Token ID on Hedera
+
+- **Question:** What is the official Circle-issued USDC token ID on Hedera testnet?
+- **Answer:** Circle's official USDC contract addresses documentation lists Hedera Testnet USDC as **`0.0.429274`** (and Hedera Mainnet USDC as `0.0.456858`), using 6 decimal base units (1 USDC = `1,000,000` units).
+- **Source URLs:**
+  - https://developers.circle.com/stablecoins/usdc-contract-addresses
+- **Date checked:** 2026-12-05
+- **Confidence:** High
+
+---
+
+## 4. x402 on Hedera & External x402 Service
+
+- **Question:** What facilitator, supported assets, and SDK exist for x402 on Hedera testnet, and is there a verified external x402 endpoint the market agent can pay for an input?
+- **Answer:**
+  - **Facilitator:** Blocky402 operates an open-access, free testnet facilitator at `https://api.testnet.blocky402.com` (`GET /supported`, `POST /verify`, `POST /settle`). Querying `/supported` live confirms `x402Version: 2`, `scheme: "exact"`, `network: "hedera:testnet"`, `feePayer: "0.0.7162784"`, and `assetTransferMethods: ["cryptoTransfer", "transferExecutor"]`.
+  - **Supported assets & SDK:** `@x402/hedera` (`ExactHederaScheme`, `createClientHederaSigner`) together with `@x402/fetch` and `@x402/core/client` support `hedera:testnet` payments in HBAR (`0.0.0`, in tinybars) and HTS fungible tokens such as testnet USDC (`0.0.429274`, 6 decimals). Direct Mirror Node verification remains the fallback if the hosted facilitator is unreachable.
+  - **External x402 service for market agent input:** **UNRESOLVED** — Official Hedera and Blocky402 docs show PoC/example repos (`hedera-dev/x402-inference-pay-per-request-poc`) but do not list a persistent, third-party public Hedera testnet x402 endpoint owned by an outside counterparty.
+  - **Owner for UNRESOLVED item:** Team / human participant (check ETHGlobal Discord or partner booths during the event for another team's live x402 endpoint on `hedera:testnet`; if none is available, the market agent's verified on-chain input remains escrow account creation per `§4.12` / `§4.14`).
+- **Source URLs:**
+  - https://api.testnet.blocky402.com/supported
+  - https://blocky402.com/
+  - https://www.npmjs.com/package/@x402/hedera
+  - https://github.com/hedera-dev/x402-inference-pay-per-request-poc
+- **Date checked:** 2026-12-05
+- **Confidence:** High for facilitator/SDK/assets; **UNRESOLVED** for third-party external x402 endpoint URL
+
+---
+
+## 5. HCS Limits, Submit Keys, Mirror Node REST Endpoints & HCS-14
+
+- **Question:** What are the HCS message size limit, topic submit key rules, Mirror Node REST endpoints (topic messages, account transactions, transaction lookup, network exchange rate), and HCS-14 agent identity specs?
+- **Answer:**
+  - **HCS message size limit:** Individual HCS messages / chunks are limited to **1024 bytes (1 KB)**. The SDK splits larger payloads into up to 20 chunks by default (`setMaxChunks`, `setChunkSize`), but ShelfLife keeps single HCS messages under 1024 bytes and stores oversized payloads in Postgres `ledger_payloads (hash, json)` (`§4.7`, `§4.14`).
+  - **Submit keys:** `TopicCreateTransaction` accepts `setSubmitKey(...)`. When set, every `TopicMessageSubmitTransaction` to that topic must be signed by that submit key.
+  - **Mirror Node REST API (Hedera testnet base URL `https://testnet.mirrornode.hedera.com`):**
+    - Topic messages: `GET /api/v1/topics/{topicId}/messages` (also `/api/v1/topics/{topicId}/messages/{sequenceNumber}` and `/api/v1/topics/messages/{timestamp}`).
+    - Account transactions: `GET /api/v1/transactions?account.id=0.0.X` (official Mirror Nodes bound unbounded queries to a recent rolling window unless `timestamp=` filters are supplied) and `GET /api/v1/balances?account.id=0.0.X` / `GET /api/v1/accounts/{id}`.
+    - Transaction lookup: `GET /api/v1/transactions/{transactionId}` using hyphenated format `shard.realm.num-seconds-nanoseconds` (e.g. `0.0.9401-1598924675-825250000`).
+    - Network exchange rate: `GET /api/v1/network/exchangerate` (verified live on `testnet.mirrornode.hedera.com`), returning `current_rate` and `next_rate` with `cent_equivalent`, `hbar_equivalent`, and `expiration_time` (`1 HBAR = cent_equivalent / hbar_equivalent` USD cents).
+  - **HCS-14 (optional extra points):** Universal Agent ID (UAID) standard stewarded by Hiero / Hashgraph Online (`hol.org`), wrapping W3C DIDs (`uaid:did:...`) or deterministic SHA-384 Base58 AIDs (`uaid:aid:...;registry=hol;proto=...`) with routing metadata across Hedera (`hedera:testnet:0.0.x`), A2A, and MCP.
+- **Source URLs:**
+  - https://docs.hedera.com/native/consensus/submit-message.md
+  - https://docs.hedera.com/native/consensus/create-topic.md
+  - https://docs.hedera.com/native/tutorials/consensus/private-topic.md
+  - https://docs.hedera.com/reference/rest-api/index.md
+  - https://docs.hedera.com/api-reference/topics/list-topic-messages-by-id.md
+  - https://docs.hedera.com/api-reference/topics/get-topic-message-by-id-and-sequence-number.md
+  - https://docs.hedera.com/api-reference/transactions/list-transactions.md
+  - https://docs.hedera.com/api-reference/transactions/get-transaction-by-id.md
+  - https://docs.hedera.com/api-reference/network/get-the-network-exchange-rate-to-estimate-costs.md
+  - https://testnet.mirrornode.hedera.com/api/v1/network/exchangerate
+  - https://hol.org
+- **Date checked:** 2026-12-05
+- **Confidence:** High
+
+---
+
+## 6. ENSv2 on Sepolia, ENSIP-25/26/28/31 & Hedera Coin Type
+
+- **Question:** Are ENSv2 contracts live on Sepolia for subnames and text records, how do ENSIP-25, ENSIP-26, ENSIP-28, and ENSIP-31 format records, and what is the SLIP-0044 coin type for Hedera?
+- **Answer:**
+  - **ENSv2 on Sepolia (`chainId: 11155111`):** Live and active (`sepolia.app.ens.domains`, `sepolia.explorer.ens.domains`). Official Sepolia deployment addresses in `ensdomains/contracts-v2` (deployed `2026-06-29T05:35:12.452Z`):
+    - `UpgradableUniversalResolverProxy`: `0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe`
+    - `UniversalResolverV2`: `0x85edf8b6b7d4211e2b07aa687506b746357b92cf`
+    - `ETHRegistry`: `0x67b728a792e789a8978b30cf1b3b641f19354b43`
+    - `ETHRegistrar`: `0xa4449a0dd2b83007553d9b1d28b583a46a805a30`
+    - `RootRegistry`: `0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c`
+    - `VerifiableFactory`: `0x118bc31a50d559f7015a8da26d54b3b030cdb70f`
+    - `PublicResolverV2`: `0xd25f66dd4ff61486c2c5c1e6201a23576698d3df`
+  - **Subnames & Resolver ABI:** ENSv2 uses `PermissionedRegistry` (`ERC1155Singleton` + Enhanced Access Control) and dynamically deployed per-name/account `PermissionedResolver` proxies (or a shared resolver like `PublicResolverV2`). Native `PermissionedResolver` setters accept **DNS-encoded names (`bytes`)** (`setText(bytes,string,string)`, `setAddress(bytes,uint256,bytes)`) rather than `bytes32` namehash, and reads go through `UniversalResolver` / ENSIP-10 `resolve(bytes,bytes)`. `ensdomains/ens-cli` is marked an experimental preview (writes unsigned `{to, data, value}` calldata using `viem`), so ShelfLife uses `viem` directly against the Sepolia ENSv2 contracts.
+  - **Hedera coin type (SLIP-0044 / ENSIP-9):** **`3030`** (`HBAR`, `Hedera HBAR`).
+  - **ENSIP-25 / 26 / 28 / 31:**
+    - **ENSIP-25:** Text key `agent-registration[<erc7930-registry>][<agentId>]` set to `"1"` (or non-empty) verifying an on-chain AI agent registry entry. *(If ShelfLife uses an ERC-8004 registry on Sepolia/Hedera, the registry address must be confirmed before setting this key.)*
+    - **ENSIP-26:** Text keys `agent-context` (agent description/metadata) and `agent-endpoint[<protocol>]` (e.g., `mcp`, `a2a`, URL value).
+    - **ENSIP-28:** ENSIP-24 data record `account[<erc7930-chain-id>][<index>]` paired with an EIP-712 consent signature from the listed account.
+    - **ENSIP-31:** ENSIP-24 data record `payment-preference` containing concatenated ERC-7930 interoperable asset/chain entries in preference order.
+  - **Human dependency:** Parent domain `ENS_PARENT_NAME` must be registered/migrated on Sepolia ENSv2 by a team member (`docs/HUMAN_TASKS.md` task 4), with subregistry/resolver setup confirmed.
+- **Source URLs:**
+  - https://docs.ens.domains/learn/deployments
+  - https://github.com/ensdomains/contracts-v2/tree/main/contracts/deployments/sepolia
+  - https://docs.ens.domains/ensv2/overview
+  - https://docs.ens.domains/ensv2/subnames
+  - https://docs.ens.domains/ensv2/permissioned-registry
+  - https://docs.ens.domains/ensip/9
+  - https://docs.ens.domains/ensip/25
+  - https://docs.ens.domains/ensip/26
+  - https://docs.ens.domains/ensip/28
+  - https://docs.ens.domains/ensip/31
+  - https://github.com/ensdomains/ens-cli
+  - https://github.com/satoshilabs/slips/blob/master/slip-0044.md
+- **Date checked:** 2026-12-05
+- **Confidence:** High for Sepolia ENSv2 deployments, coin type `3030`, and ENSIP key formats; note `PermissionedResolver` vs `PublicResolverV2` exact ABI for the registered `ENS_PARENT_NAME` should be verified against the deployed parent's resolver in Phase 12 once task 4 (`ENS_PARENT_NAME`) is complete.
+
+---
+
+## 7. UPI Payment Link Parameters (`upi://pay`)
+
+- **Question:** What are the rules and formats for `pa`, `pn`, `am`, `cu`, `tr`, and `tn` in `upi://pay` deep links under the NPCI UPI Linking Specification?
+- **Answer:**
+  - URI scheme: `upi://pay?...` with URL-encoded query parameters:
+    - `pa` (Payee Address / VPA): **Required**. Target UPI ID (e.g., `shop@bank`).
+    - `pn` (Payee Name): URL-encoded payee/shop display name.
+    - `am` (Amount): Decimal INR string with up to 2 decimal places (converted from integer paise as `(paise / 100).toFixed(2)` using integer math, no floats); locks amount in most UPI apps.
+    - `cu` (Currency): Must be **`INR`**.
+    - `tr` (Transaction Reference ID): Merchant/order reference string used to reconcile payments against an order (`orderId`).
+    - `tn` (Transaction Note): Short URL-encoded memo shown to payer and payee (kept `<= 50` characters).
+  - Note: Cryptographic `sign` is only for enterprise/verified merchant flows; direct shop VPA links omit `sign` and rely on manual shop payment confirmation (`§4.6` Rail A).
+- **Source URLs:**
+  - Web search summaries referencing NPCI UPI Linking Specification (primary NPCI PDF was not directly fetched in this session; see **UNRESOLVED / Action** below).
+- **Date checked:** 2026-12-05
+- **Confidence:** Medium (**UNRESOLVED** for primary NPCI PDF verification; **Owner:** Human team member to sanity-test a generated `upi://pay` QR/link on an Indian UPI app with a recruited shop VPA during `docs/HUMAN_TASKS.md` task 5 / Phase 9).

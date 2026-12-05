@@ -30,7 +30,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §9 Reliability, observability and reconciliation | `apps/api`, `apps/web` | Correlation IDs, alerts & reconciliation diff tests | Planned |
 | §10 Stack & CI | `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.github/workflows/ci.yml` | CI lint, type-check & Vitest run with Postgres | In Progress |
 | §11 Build plan | `docs/TASKS.md`, `.agent/workflows/*` | Phase gate checklist completion | In Progress |
-| §12 Verify before building | `docs/VERIFIED.md` | Official doc URLs recorded for all §12 items | Planned |
+| §12 Verify before building | `docs/VERIFIED.md` | Official doc URLs recorded for all §12 items | Verified |
 | §13 Changes from production plan | `docs/ARCHITECTURE.md`, `README.md` | Audit against §13 exclusions | Planned |
 | §14 Limitations and roadmap | `README.md` | README audit against §14 checklist | Planned |
 | §15 Build prompts | `.agent/workflows/*` | Sequential gate tags (`gate-1` .. `gate-15`) | In Progress |

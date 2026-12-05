@@ -6,3 +6,4 @@ ENS) was used for code generation. Every change was reviewed by the team before 
 | Phase | Files generated | Model | Reviewed by |
 |---|---|---|---|
 | Phase 1 | `package.json`, `pnpm-workspace.yaml`, `tsconfig*.json`, `eslint.config.mjs`, `.prettierrc.json`, `.prettierignore`, `vitest.config.ts`, `.github/workflows/ci.yml`, `.env.example`, `docs/TASKS.md`, `docs/TRACEABILITY.md`, `apps/*/`, `packages/*/` | Gemini 4 Hydrogen (Antigravity) | |
+| Phase 2 | `docs/VERIFIED.md`, `docs/ARCHITECTURE.md` (Render hosting update), `.env.example`, `docs/HUMAN_TASKS.md`, `docs/TASKS.md`, `docs/TRACEABILITY.md` | Gemini 4 Hydrogen (Antigravity) | |

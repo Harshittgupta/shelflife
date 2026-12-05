@@ -98,7 +98,8 @@ Two intake paths:
 2. Manual entry (fallback), with a photo of the packet stored as evidence.
 
 Store at batch level: product_id, batch_id, expiry_date, date_type
-(use_by | best_before), quantity, shop_id, photo_ref, captured_by, captured_at.
+(use_by | best_before), quantity, shop_id, photo_ref (and resized ~200 KB photo
+bytes stored in Postgres; no local disk storage), captured_by, captured_at.
 The photo is the audit trail for "this date was real when listed."
 
 ### 4.2 Core backend
@@ -108,7 +109,11 @@ The photo is the audit trail for "this date was real when listed."
   transaction. A relay publishes outbox rows to HCS and to the agent runtime, so
   the ledger and the database cannot disagree.
 - Idempotency keys on every claim, payment, release and refund endpoint.
-- One modular service. No microservices.
+- One modular service. No microservices and no separate worker process: the
+  outbox relay, treasury controller, ENS updater, and reconciliation run as
+  scheduled loops inside the API process and must be safe to restart at any
+  moment.
+- Expose `GET /health` (no auth, no secrets) for uptime pinging.
 
 ### 4.3 Agent runtime
 
@@ -393,7 +398,8 @@ reflect conservative prototype settings (not regulatory advice):
    demo.
 10. **Environment config:** All variable names in `.env.example` (empty values
     only) follow these unit-explicit names plus `DATABASE_READ_URL`, `PORT`,
-    `UPLOAD_DIR`, `VITE_API_URL`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`.
+    `VITE_API_URL`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet
+    photos are stored in Postgres.)
 
 ## 5. Core data model
 
@@ -401,7 +407,7 @@ reflect conservative prototype settings (not regulatory advice):
 |---|---|
 | shops | id, ens_label, hedera_account, upi_vpa, fssai_licence, status, floor_policy, approved_by, approved_at, flags |
 | products | id, gtin, name, category, shelf_rules |
-| batches | id, shop_id, product_id, expiry_date, date_type, qty, photo_ref, captured_by, captured_at |
+| batches | id, shop_id, product_id, expiry_date, date_type, qty, photo_ref, photo_bytes (~200 KB resized), captured_by, captured_at |
 | listings | id, batch_id, list_price_paise, params, current_price_paise, status |
 | buyers | id, type, hedera_account, daily_limit_paise, rules |
 | orders | id, listing_id, buyer_id, qty, price_paise, inr_per_usd, asset, amount_base_units, rail, status, deadline |
@@ -563,9 +569,17 @@ Human-only tasks are listed in docs/HUMAN_TASKS.md. Never paste keys into a prom
 
 - Public GitHub repo built from scratch inside the window, with regular small
   commits. No bulk dumps.
-- Public live demo deployed (API, PWA, and public dashboard) before submitting,
-  with a working URL included in the submission (required by ENS rules; video
-  alone does not qualify).
+- Public live demo deployed on **Render free tier** (one web service serving both
+  the API and the built PWA, plus one free Render Postgres database) before
+  submitting, with a working URL included in the submission (required by ENS rules;
+  video alone does not qualify):
+  1. No separate worker: the outbox relay, treasury controller, ENS updater, and
+     reconciliation run as scheduled loops inside the API process, and must be
+     safe to restart at any moment.
+  2. Expose `GET /health` (no auth, no secrets) for an uptime pinger.
+  3. No local file storage: packet photos are resized to ~200 KB and stored in
+     Postgres (`UPLOAD_DIR` removed from `.env.example`).
+  4. All config comes from environment variables set in Render's dashboard.
 - Demo video within the length limit on the submission form, showing live
   HashScan transactions, live ENS records changing after a sale, and real packets
   from a real shop.

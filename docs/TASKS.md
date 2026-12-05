@@ -23,11 +23,11 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
 ## §4 Components
 
 ### §4.1 Inventory capture
-- [ ] Implement primary packet-scan intake (barcode lookup against `products` table, unknown product creation, OCR date proposal in editable field, explicit owner confirmation) and manual entry fallback with mandatory packet photo (`§4.1`).
+- [ ] Implement primary packet-scan intake (barcode lookup against `products` table, unknown product creation, OCR date proposal in editable field, explicit owner confirmation) and manual entry fallback with mandatory packet photo resized to ~200 KB and stored in Postgres (`§4.1`).
   - **Acceptance test:** API + PWA tests verify batch creation fails without `photo_ref` or owner confirmation, stores `product_id`, `batch_id`, `expiry_date`, `date_type`, `quantity`, `shop_id`, `photo_ref`, `captured_by`, `captured_at`, and persists unknown barcodes to `products`.
 
 ### §4.2 Core backend
-- [ ] Implement Postgres schema, transactional outbox relay (to HCS and agent runtime), and idempotency keys on claim, payment, release, and refund endpoints in one modular service (`§4.2`).
+- [ ] Implement Postgres schema, crash/restart-safe in-process scheduled loops (outbox relay, treasury controller, ENS updater, reconciliation), `GET /health` (no auth, no secrets), and idempotency keys on claim, payment, release, and refund endpoints in one modular service serving API + built PWA (`§4.2`, `§16`).
   - **Acceptance test:** Postgres integration test confirms state change + `ledger_outbox` insert commit atomically (rollback leaves neither); replaying any money-affecting endpoint with the same `Idempotency-Key` returns the cached response without duplicate side effects.
 
 ### §4.3 Agent runtime

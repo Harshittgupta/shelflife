@@ -12,7 +12,9 @@
 6. [ ] Recruit outside counterparties (other teams, friends, Discord) to buy on
        Hedera and pay for forecasts. List our own accounts in OUR_ACCOUNTS.
 7. [ ] Have a second person review docs/ESCROW_REVIEW.md before Phase 6 is passed.
-8. [ ] Deploy a public live demo (API, PWA, and public dashboard) and verify the
-       live URL works end-to-end before submitting (required by ENS prize rules).
+8. [ ] Deploy the public live demo on Render free tier (one web service serving
+       API + built PWA, one free Render Postgres database, all env vars set in
+       Render's dashboard, and an uptime pinger hitting `GET /health`) and verify
+       the live URL works end-to-end before submitting (required by ENS rules).
 9. [ ] Record the demo video from live HashScan and ENS data.
 10. [ ] Submit at least one hour before the deadline. Select Hedera and ENS.
