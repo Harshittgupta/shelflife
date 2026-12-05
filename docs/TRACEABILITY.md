@@ -9,7 +9,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §2 What "real" means here | `apps/api`, `apps/web`, `README.md` | Audit check for zero mock/seed data in prod | Planned |
 | §3 System overview | `apps/api`, `apps/web`, `packages/*` | API gateway + module integration smoke test | Planned |
 | §4.1 Inventory capture | `apps/api`, `apps/web` | Packet scan & manual fallback validation tests | Planned |
-| §4.2 Core backend (Postgres, outbox, idempotency) | `apps/api` | Postgres transaction, outbox & idempotency tests | Planned |
+| §4.2 Core backend (Postgres, outbox, idempotency) | `apps/api/src/db/` | `apps/api/src/db/db.test.ts` | Done |
 | §4.3 Agent runtime | `packages/agents` | Tool allow-list & `agent_decisions` logging tests | Planned |
 | §4.4 Policy engine and guardrails | `packages/policy/src/index.ts` | `packages/policy/src/index.test.ts` (Layer 1) | In Progress (Layer 1 Done) |
 | §4.5 Pricing engine | `packages/pricing/src/index.ts` | `packages/pricing/src/index.test.ts` | Done |
@@ -23,7 +23,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §4.12 Market agent treasury controller | `packages/agents`, `packages/policy` | Deterministic action order & fee band tests | Planned |
 | §4.13 Shop-to-shop trades (optional) | `apps/api`, `packages/escrow`, `packages/policy` | Opt-in, dual-bound & escrow settlement tests | Planned |
 | §4.14 Configuration defaults | `apps/api`, `packages/*`, `.env.example` | Config validation & integer money-unit tests | In Progress |
-| §5 Core data model | `apps/api` (migrations & queries) | Postgres schema migration & constraint tests | Planned |
+| §5 Core data model | `apps/api/src/db/migrations/0001_initial.up.sql` | `apps/api/src/db/db.test.ts` (up/down & triggers) | Done |
 | §6 Key flows | `apps/api`, `packages/*` | End-to-end flow integration tests | Planned |
 | §7 Security | `.githooks/pre-commit`, `apps/api`, `packages/hedera`, `packages/policy` | Prompt-injection, replay, rate-limit & hook tests | In Progress |
 | §8 Compliance and food safety | `packages/policy/src/index.ts`, `packages/hedera`, `packages/ens` | `packages/policy/src/index.test.ts` (cold-chain & `use_by` margins) | In Progress |

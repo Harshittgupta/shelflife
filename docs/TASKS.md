@@ -81,7 +81,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Config loader validates unit-explicit env vars with zero floats for money, and policy/pricing/escrow/ENS tests verify the configured defaults and overrides.
 
 ## §5 Core data model
-- [ ] Create Postgres migrations for all 16 tables: `shops`, `products`, `batches`, `listings`, `buyers`, `orders`, `payments`, `escrow_accounts`, `handoffs`, `disputes`, `shop_trades`, `agent_decisions`, `ledger_outbox`, `ledger_payloads`, `reconciliation_runs`, `idempotency_keys` (`§5`).
+- [x] Create Postgres migrations for all 16 tables: `shops`, `products`, `batches`, `listings`, `buyers`, `orders`, `payments`, `escrow_accounts`, `handoffs`, `disputes`, `shop_trades`, `agent_decisions`, `ledger_outbox`, `ledger_payloads`, `reconciliation_runs`, `idempotency_keys` (`§5`).
   - **Acceptance test:** Migration up/down succeeds cleanly against CI Postgres service and schema constraints (FKs, unique idempotency keys, non-null audit columns) are verified by integration tests.
 
 ## §6 Key flows
