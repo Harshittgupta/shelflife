@@ -13,7 +13,7 @@ contradict each other, stop and ask. Do not pick one silently.
 ## 0. Hackathon scope
 
 - Event: ETHGlobal Agentic Markets, Classic (Start Fresh) track.
-- Build window ends: [FILL IN AFTER CONFIRMING ON THE EVENT PAGE OR DISCORD]
+- Build window ends: 6Th Dec 2026 10:30 PM IST
 - Partner prizes: Hedera (Most Profitable Agent) and ENS. Confirm the exact track
   rules on the prizes page before Phase 1 and record them in docs/VERIFIED.md.
 - Network: Hedera testnet. ENS on Sepolia. Labelled as testnet everywhere.
