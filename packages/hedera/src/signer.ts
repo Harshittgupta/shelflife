@@ -24,6 +24,8 @@ export const ALLOWED_TX_TYPES: ReadonlySet<AllowedTxType> = new Set([
 ]);
 
 export const TESTNET_USDC_TOKEN_ID = '0.0.429274';
+export const SHOPPER_SERVICE_ACCOUNT_ID = '0.0.11727234';
+export const SHOPPER_SERVICE_MAX_TINYBARS = 100_000_000n; // 1 HBAR per test call
 
 export const ALLOWED_ASSETS: ReadonlySet<'HBAR' | 'USDC' | 'HCS'> = new Set([
   'HBAR',
@@ -135,6 +137,8 @@ export interface SignerConfig {
   hcsSubmitKey?: string | undefined;
   hcsTopicIds?: readonly string[] | undefined;
   extraAllowedDestinations?: readonly string[] | undefined;
+  /** Per-destination HBAR-only caps (in tinybars); destinations listed here reject non-HBAR transfers. */
+  destinationHbarCaps?: Record<string, bigint> | undefined;
   perTxMaxTinybars: bigint;
   perTxMaxUsdcUnits: bigint;
   perOrderMaxPaise?: number | undefined;
@@ -160,6 +164,7 @@ export class HederaSigner {
   private readonly keys = new Map<SignerRole, PrivateKey>();
   private readonly accountIds = new Map<Exclude<SignerRole, 'hcs_submit'>, string>();
   private readonly allowedDestinations = new Set<string>();
+  private readonly destinationHbarCaps = new Map<string, bigint>();
   private readonly usdcTokenId: string;
   private readonly allowedTokenIds = new Set<string>();
   private readonly disputedOrders = new Set<string>();
@@ -211,6 +216,22 @@ export class HederaSigner {
     for (const dest of config.extraAllowedDestinations ?? []) {
       if (dest) this.allowedDestinations.add(dest);
     }
+    if (config.destinationHbarCaps) {
+      for (const [dest, maxTinybars] of Object.entries(config.destinationHbarCaps)) {
+        this.allowDestinationWithHbarCap(dest, maxTinybars);
+      }
+    }
+  }
+
+  /** Allow-list an external counterparty destination strictly for HBAR transfers up to `maxTinybars`. */
+  allowDestinationWithHbarCap(destinationId: string, maxTinybars: bigint): void {
+    const trimmed = destinationId.trim();
+    if (!trimmed) return;
+    if (maxTinybars <= 0n) {
+      throw new SignerPolicyError('Per-destination HBAR cap must be positive');
+    }
+    this.allowedDestinations.add(trimmed);
+    this.destinationHbarCaps.set(trimmed, maxTinybars);
   }
 
   /** Register an active escrow account ID or verified outside destination on the allow-list. */
@@ -492,6 +513,18 @@ export class HederaSigner {
       }
     }
 
+    const hbarOnlyCap = this.destinationHbarCaps.get(req.destination);
+    if (hbarOnlyCap !== undefined) {
+      if (req.asset !== 'HBAR') {
+        reject(`Destination "${req.destination}" is allow-listed only for HBAR transfers`);
+      }
+      if (req.amountBaseUnits === undefined || BigInt(req.amountBaseUnits) > hbarOnlyCap) {
+        reject(
+          `HBAR transfer to "${req.destination}" exceeds per-call cap (${hbarOnlyCap.toString()} tinybars)`,
+        );
+      }
+    }
+
     const key = this.keys.get(req.role);
     if (!key) {
       reject(`No key configured for signer role "${req.role}"`);
@@ -564,6 +597,8 @@ export function createHederaSignerFromEnv(
       ? Number(rawPerOrderMaxPaise)
       : undefined;
 
+  const shopperPayTo = env['SHOPPER_SERVICE_PAY_TO']?.trim() || SHOPPER_SERVICE_ACCOUNT_ID;
+
   return new HederaSigner({
     accounts: {
       shop: pair('SHOP_AGENT_ACCOUNT_ID', 'SHOP_AGENT_PRIVATE_KEY'),
@@ -576,6 +611,9 @@ export function createHederaSignerFromEnv(
     usdcTokenId: env['USDC_TOKEN_ID']?.trim() || TESTNET_USDC_TOKEN_ID,
     hcsSubmitKey: env['HCS_SUBMIT_KEY']?.trim(),
     hcsTopicIds: topicIds,
+    destinationHbarCaps: {
+      [shopperPayTo]: SHOPPER_SERVICE_MAX_TINYBARS,
+    },
     perTxMaxTinybars: BigInt(env['PER_TX_MAX_TINYBARS']?.trim() || '1000000000'),
     perTxMaxUsdcUnits: BigInt(env['PER_TX_MAX_USDC_UNITS']?.trim() || '50000000'),
     perOrderMaxPaise,

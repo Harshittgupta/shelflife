@@ -53,7 +53,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Signer unit tests reject non-allow-listed destinations/tx types, amounts above cap, fees `> MAX_FEE_BPS`, and any call when `ESCROW_PAUSED=true`; Hedera testnet integration test posts and reads back an HCS sale message via Mirror Node without PII.
 
 ### §4.8 Forecast service behind x402
-- [ ] Implement `GET /forecast?shop=...&date=...` returning HTTP `402 Payment Required` (`FORECAST_PRICE_USDC_UNITS=50000`, testnet USDC, paid to `MARKET_AGENT_ACCOUNT_ID`), verifying Hedera testnet payment on Mirror Node on retry, computing forecast strictly from real shop sales history (or returning low-confidence/refusal), logging to `forecast-calls` HCS topic, and tagging `OUR_ACCOUNTS` (`§4.8`).
+- [x] Implement `GET /forecast?shop=...&date=...` (free insufficient-history check before `402`) and `GET /quote` (`x402 v2`, `exact`, `hedera:testnet`, Blocky402, `FORECAST_PRICE_USDC_UNITS=50000`, paid to `MARKET_AGENT_ACCOUNT_ID`), verifying Mirror Node settlement before answering, rejecting reused or underpaid proofs, logging calls to `forecast-calls` with `OUR_ACCOUNTS` exclusion, and integrating external shopper double-charge audit (`0.0.11727234`, `1 HBAR` cap) pausing paid sales on double-charge detection (`§4.8`). *(Live call to `shopper-service-xi.vercel.app` and external paid call held until confirmed deployed.)*
   - **Acceptance test:** API test confirms unauthenticated/unpaid request returns `402` with payment instructions, paid request with verified Mirror Node tx returns real-history forecast or low-confidence notice, and `OUR_ACCOUNTS` calls are tagged and excluded from external revenue totals.
 
 ### §4.9 ENS identity (ENSv2 on Sepolia)

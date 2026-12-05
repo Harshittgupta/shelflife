@@ -1,0 +1,592 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Server } from 'node:http';
+import {
+  AccountId,
+  Client,
+  Hbar,
+  PrivateKey,
+  Transaction,
+  TransactionId,
+  TransferTransaction,
+} from '@hiero-ledger/sdk';
+import {
+  decodePaymentRequiredHeader,
+  decodePaymentResponseHeader,
+  encodePaymentResponseHeader,
+  encodePaymentSignatureHeader,
+} from '@x402/core/http';
+import type { PaymentPayload } from '@x402/core/types';
+import {
+  HederaSigner,
+  SHOPPER_SERVICE_ACCOUNT_ID,
+  SHOPPER_SERVICE_MAX_TINYBARS,
+  TESTNET_USDC_TOKEN_ID,
+  toMirrorTransactionId,
+  type MirrorTransaction,
+} from '@shelflife/hedera';
+import { Pool } from 'pg';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  DEFAULT_BLOCKY402_FEE_PAYER,
+  DEFAULT_FORECAST_PRICE_USDC_UNITS,
+  X402Service,
+  createAppServer,
+  parseOurAccountsSet,
+  runShopperDoubleChargeAudit,
+} from '../index.js';
+
+function resolveTestDatabaseUrl(): string | undefined {
+  const fromEnv = process.env['TEST_DATABASE_URL']?.trim();
+  if (fromEnv) return fromEnv;
+
+  const envPath = resolve(process.cwd(), '.env');
+  if (!existsSync(envPath)) return undefined;
+  for (const line of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('TEST_DATABASE_URL=')) {
+      const val = trimmed.slice('TEST_DATABASE_URL='.length).trim();
+      return val || undefined;
+    }
+  }
+  return undefined;
+}
+
+const TEST_DATABASE_URL = resolveTestDatabaseUrl();
+if (process.env['CI'] === 'true' && !TEST_DATABASE_URL) {
+  throw new Error('TEST_DATABASE_URL must be configured in CI for x402 API tests');
+}
+
+async function buildSignedUsdcPaymentHeaderAsync(params: {
+  payerAccountId: string;
+  payerKey: PrivateKey;
+  payToAccountId: string;
+  feePayerAccountId: string;
+  amountUsdcUnits: bigint;
+}): Promise<{ encodedHeader: string; txId: string }> {
+  const tx = new TransferTransaction()
+    .addTokenTransfer(TESTNET_USDC_TOKEN_ID, params.payerAccountId, -params.amountUsdcUnits)
+    .addTokenTransfer(TESTNET_USDC_TOKEN_ID, params.payToAccountId, params.amountUsdcUnits)
+    .setNodeAccountIds([AccountId.fromString('0.0.3')])
+    .setTransactionId(TransactionId.generate(AccountId.fromString(params.feePayerAccountId)))
+    .freeze();
+  await tx.sign(params.payerKey);
+  const txBytesB64 = Buffer.from(await tx.toBytesAsync()).toString('base64');
+  const txId = tx.transactionId?.toString() ?? '';
+
+  const payload: PaymentPayload = {
+    x402Version: 2,
+    resource: {
+      url: 'http://localhost/quote',
+      description: 'quote',
+      mimeType: 'application/json',
+    },
+    accepted: {
+      scheme: 'exact',
+      network: 'hedera:testnet',
+      asset: TESTNET_USDC_TOKEN_ID,
+      amount: params.amountUsdcUnits.toString(),
+      payTo: params.payToAccountId,
+      maxTimeoutSeconds: 120,
+      extra: {
+        feePayer: params.feePayerAccountId,
+        assetTransferMethod: 'cryptoTransfer',
+      },
+    },
+    payload: { transaction: txBytesB64 },
+  };
+  return {
+    encodedHeader: encodePaymentSignatureHeader(payload),
+    txId,
+  };
+}
+
+describe.skipIf(!TEST_DATABASE_URL)(
+  'x402 /forecast, /quote, and shopper audit integration (§4.8)',
+  () => {
+    let pool: Pool | undefined;
+    let server: Server | undefined;
+    let baseUrl = '';
+
+    const marketAccountId = '0.0.11747969';
+    const internalBuyerAccount = '0.0.11747967';
+    const outsideCallerAccount = '0.0.11727234';
+    const internalBuyerKey = PrivateKey.generateECDSA();
+    const outsideCallerKey = PrivateKey.generateECDSA();
+
+    const mirrorStore = new Map<string, MirrorTransaction[]>();
+    let settleCount = 0;
+
+    const thinShopLabel = 'thin-kirana.shelflife.eth';
+    const richShopLabel = 'rich-kirana.shelflife.eth';
+    let x402Service: X402Service;
+
+    beforeAll(async () => {
+      if (!TEST_DATABASE_URL) throw new Error('TEST_DATABASE_URL required');
+
+      const adminPool = new Pool({ connectionString: TEST_DATABASE_URL });
+      try {
+        await adminPool.query('DROP SCHEMA IF EXISTS test_x402 CASCADE');
+        await adminPool.query('CREATE SCHEMA test_x402');
+      } finally {
+        await adminPool.end();
+      }
+
+      pool = new Pool({
+        connectionString: TEST_DATABASE_URL,
+        options: '-c search_path=test_x402,public',
+      });
+
+      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+      const migrationsDir = resolve(repoRoot, 'apps/api/src/db/migrations');
+      const migrationFiles = readdirSync(migrationsDir)
+        .filter((f) => f.endsWith('.up.sql'))
+        .sort();
+      for (const file of migrationFiles) {
+        const sql = readFileSync(resolve(migrationsDir, file), 'utf8');
+        await pool.query(sql);
+      }
+
+      // Seed active shops: thinShop (<5 samples) & richShop (6 completed samples)
+      const thinShopRes = await pool.query<{ id: string }>(
+        `INSERT INTO shops (ens_label, upi_vpa, fssai_licence, status, approved_by, approved_at)
+         VALUES ($1, 'thin@upi', 'FSSAI-THIN', 'active', 'team', now())
+         RETURNING id`,
+        [thinShopLabel],
+      );
+      const richShopRes = await pool.query<{ id: string }>(
+        `INSERT INTO shops (ens_label, upi_vpa, fssai_licence, status, approved_by, approved_at)
+         VALUES ($1, 'rich@upi', 'FSSAI-RICH', 'active', 'team', now())
+         RETURNING id`,
+        [richShopLabel],
+      );
+      const prodRes = await pool.query<{ id: string }>(
+        `INSERT INTO products (gtin, name, category) VALUES ('8900000000001', 'Atta 5kg', 'staples') RETURNING id`,
+      );
+      const buyerRes = await pool.query<{ id: string }>(
+        `INSERT INTO buyers (type, daily_limit_paise, verified) VALUES ('household', 500000, true) RETURNING id`,
+      );
+
+      const thinShopId = thinShopRes.rows[0]?.id ?? '';
+      const richShopId = richShopRes.rows[0]?.id ?? '';
+      const productId = prodRes.rows[0]?.id ?? '';
+      const buyerId = buyerRes.rows[0]?.id ?? '';
+
+      // 2 samples for thinShop (insufficient history < 5)
+      for (let i = 0; i < 2; i += 1) {
+        const bRes = await pool.query<{ id: string }>(
+          `INSERT INTO batches (shop_id, product_id, expiry_date, date_type, qty, photo_ref, captured_by)
+           VALUES ($1, $2, '2026-12-20', 'best_before', 5, 'pg:photo:thin', 'owner')
+           RETURNING id`,
+          [thinShopId, productId],
+        );
+        await pool.query(
+          `INSERT INTO listings (batch_id, list_price_paise, params, current_price_paise, status)
+           VALUES ($1, 10000, '{"floorRatio":0.3,"steepness":1.5}'::jsonb, 8000, 'active')`,
+          [bRes.rows[0]?.id ?? ''],
+        );
+      }
+
+      // 6 completed samples for richShop (sufficient history >= 5)
+      for (let i = 0; i < 6; i += 1) {
+        const bRes = await pool.query<{ id: string }>(
+          `INSERT INTO batches (shop_id, product_id, expiry_date, date_type, qty, photo_ref, captured_by)
+           VALUES ($1, $2, '2026-12-20', 'best_before', 10, 'pg:photo:rich', 'owner')
+           RETURNING id`,
+          [richShopId, productId],
+        );
+        const lRes = await pool.query<{ id: string }>(
+          `INSERT INTO listings (batch_id, list_price_paise, params, current_price_paise, status)
+           VALUES ($1, 10000, '{"floorRatio":0.3,"steepness":1.5}'::jsonb, 8000, 'active')
+           RETURNING id`,
+          [bRes.rows[0]?.id ?? ''],
+        );
+        await pool.query(
+          `INSERT INTO orders (listing_id, buyer_id, qty, price_paise, inr_per_usd, asset, amount_base_units, rail, status, deadline)
+           VALUES ($1, $2, 6, 8000, 85.000000, 'INR', 48000, 'upi_direct', 'Released', now() + interval '1 day')`,
+          [lRes.rows[0]?.id ?? '', buyerId],
+        );
+      }
+
+      x402Service = new X402Service({
+        writePool: pool,
+        readPool: pool,
+        marketAccountId,
+        priceUsdcUnits: DEFAULT_FORECAST_PRICE_USDC_UNITS,
+        ourAccounts: parseOurAccountsSet({
+          OUR_ACCOUNTS: `${internalBuyerAccount}, ${marketAccountId}`,
+        }),
+        mirrorPollAttempts: 2,
+        mirrorPollIntervalMs: 0,
+        sleep: () => Promise.resolve(),
+        nowMs: () => Date.parse('2026-12-06T00:00:00.000Z'),
+        mirrorNode: {
+          fetchTransactionById(txId: string) {
+            return Promise.resolve(mirrorStore.get(toMirrorTransactionId(txId)) ?? []);
+          },
+        },
+        facilitator: {
+          verify() {
+            return Promise.resolve({ isValid: true });
+          },
+          settle(payload) {
+            settleCount += 1;
+            const rawB64 = payload.payload['transaction'];
+            if (typeof rawB64 !== 'string') {
+              return Promise.resolve({
+                success: false,
+                transaction: '',
+                network: 'hedera:testnet' as const,
+                errorReason: 'missing_tx',
+              });
+            }
+            const parsedTx = Transaction.fromBytes(Buffer.from(rawB64, 'base64'));
+            if (!(parsedTx instanceof TransferTransaction)) {
+              throw new Error('Expected TransferTransaction in mock settle');
+            }
+            const txId = parsedTx.transactionId?.toString() ?? '';
+            const normId = toMirrorTransactionId(txId);
+            const transfers: Array<{ token_id: string; account: string; amount: number }> = [];
+            for (const [tid, acctMap] of parsedTx.tokenTransfers) {
+              for (const [acct, amt] of acctMap) {
+                transfers.push({
+                  token_id: tid.toString(),
+                  account: acct.toString(),
+                  amount: Number(amt.toString()),
+                });
+              }
+            }
+            mirrorStore.set(normId, [
+              {
+                transaction_id: txId,
+                consensus_timestamp: '1796500000.000000001',
+                result: 'SUCCESS',
+                name: 'CRYPTOTRANSFER',
+                token_transfers: transfers,
+              },
+            ]);
+            return Promise.resolve({
+              success: true,
+              transaction: txId,
+              network: 'hedera:testnet' as const,
+            });
+          },
+        },
+      });
+
+      server = createAppServer({
+        writePool: pool,
+        readPool: pool,
+        x402: x402Service,
+      });
+
+      await new Promise<void>((resolveListen) => {
+        server?.listen(0, '127.0.0.1', () => {
+          const addr = server?.address();
+          if (addr && typeof addr === 'object') {
+            baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+          }
+          resolveListen();
+        });
+      });
+    });
+
+    beforeEach(async () => {
+      settleCount = 0;
+      if (pool) {
+        await x402Service.setSalesPaused(false, null);
+      }
+    });
+
+    afterAll(async () => {
+      if (server) {
+        await new Promise<void>((res) => {
+          server?.close(() => {
+            res();
+          });
+        });
+      }
+      if (pool) {
+        await pool.query('DROP SCHEMA IF EXISTS test_x402 CASCADE').catch(() => undefined);
+        await pool.end();
+      }
+    });
+
+    it('returns free insufficient-history response on GET /forecast without charging 402', async () => {
+      const res = await fetch(`${baseUrl}/forecast?shop=${thinShopLabel}&date=2026-12-07`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('PAYMENT-REQUIRED')).toBeNull();
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body['charged']).toBe(false);
+      expect(body['sufficientHistory']).toBe(false);
+      expect(body['status']).toBe('insufficient_history');
+      expect(settleCount).toBe(0);
+    });
+
+    it('rejects invalid /quote and /forecast inputs cleanly with 400 before ever returning 402 or charging', async () => {
+      const badQuote1 = await fetch(
+        `${baseUrl}/quote?listPricePaise=0&category=dairy&dateType=use_by&expiryDate=2026-12-10`,
+      );
+      expect(badQuote1.status).toBe(400);
+      expect(badQuote1.headers.get('PAYMENT-REQUIRED')).toBeNull();
+
+      const badQuote2 = await fetch(
+        `${baseUrl}/quote?listPricePaise=5000&category=dairy&dateType=invalid_type&expiryDate=2026-12-10`,
+      );
+      expect(badQuote2.status).toBe(400);
+
+      const badQuote3 = await fetch(
+        `${baseUrl}/quote?listPricePaise=5000&category=dairy&dateType=use_by&expiryDate=2026-02-30`,
+      );
+      expect(badQuote3.status).toBe(400);
+
+      const badForecast = await fetch(`${baseUrl}/forecast?shop=${richShopLabel}&date=bad-date`);
+      expect(badForecast.status).toBe(400);
+      expect(settleCount).toBe(0);
+    });
+
+    it('returns HTTP 402 with x402 v2 requirements on unpaid /quote and /forecast requests', async () => {
+      const quoteRes = await fetch(
+        `${baseUrl}/quote?listPricePaise=12000&category=dairy&dateType=use_by&expiryDate=2026-12-10`,
+      );
+      expect(quoteRes.status).toBe(402);
+      const prHdr = quoteRes.headers.get('PAYMENT-REQUIRED');
+      expect(prHdr).toBeTruthy();
+      const decodedPr = decodePaymentRequiredHeader(prHdr ?? '');
+      expect(decodedPr.x402Version).toBe(2);
+      expect(decodedPr.accepts[0]?.scheme).toBe('exact');
+      expect(decodedPr.accepts[0]?.network).toBe('hedera:testnet');
+      expect(decodedPr.accepts[0]?.asset).toBe(TESTNET_USDC_TOKEN_ID);
+      expect(decodedPr.accepts[0]?.amount).toBe('50000');
+      expect(decodedPr.accepts[0]?.payTo).toBe(marketAccountId);
+      expect(decodedPr.accepts[0]?.extra['feePayer']).toBe(DEFAULT_BLOCKY402_FEE_PAYER);
+
+      const forecastRes = await fetch(`${baseUrl}/forecast?shop=${richShopLabel}&date=2026-12-07`);
+      expect(forecastRes.status).toBe(402);
+      expect(forecastRes.headers.get('PAYMENT-REQUIRED')).toBeTruthy();
+    });
+
+    it('rejects underpaid proofs without settling or serving paid content', async () => {
+      const underpaid = await buildSignedUsdcPaymentHeaderAsync({
+        payerAccountId: outsideCallerAccount,
+        payerKey: outsideCallerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountUsdcUnits: 49_999n,
+      });
+
+      const res = await fetch(
+        `${baseUrl}/quote?listPricePaise=12000&category=staples&dateType=best_before&expiryDate=2026-12-10`,
+        { headers: { 'PAYMENT-SIGNATURE': underpaid.encodedHeader } },
+      );
+      expect(res.status).toBe(402);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body['reason']).toBe('underpaid_proof');
+      expect(settleCount).toBe(0);
+    });
+
+    it('settles valid x402 payment, checks Mirror Node, serves /quote (cold-chain & schedule) and /forecast, tags OUR_ACCOUNTS, and blocks proof reuse', async () => {
+      if (!pool) throw new Error('pool missing');
+
+      // 1) Outside caller pays for /quote (cold-chain category "dairy" without cold-chain approval)
+      const quoteProof = await buildSignedUsdcPaymentHeaderAsync({
+        payerAccountId: outsideCallerAccount,
+        payerKey: outsideCallerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountUsdcUnits: 50_000n,
+      });
+
+      const quoteUrl = `${baseUrl}/quote?listPricePaise=12000&category=dairy&dateType=use_by&expiryDate=2026-12-10`;
+      const qRes = await fetch(quoteUrl, {
+        headers: { 'PAYMENT-SIGNATURE': quoteProof.encodedHeader },
+      });
+      expect(qRes.status).toBe(200);
+      expect(qRes.headers.get('PAYMENT-RESPONSE')).toBeTruthy();
+      expect(settleCount).toBe(1);
+
+      const qBody = (await qRes.json()) as {
+        delistAtIst: string;
+        pickupDeadlineIst: string;
+        policyVerdict: { allowed: boolean; reasons: Array<{ code: string }> };
+        markdownSchedule: Array<{ pricePaise: number }>;
+      };
+      expect(qBody.delistAtIst).toBe('2026-12-09T00:00:00+05:30');
+      expect(qBody.pickupDeadlineIst).toBe('2026-12-09T12:00:00+05:30');
+      expect(qBody.policyVerdict.allowed).toBe(false);
+      expect(qBody.policyVerdict.reasons.some((r) => r.code === 'COLD_CHAIN_NOT_APPROVED')).toBe(
+        true,
+      );
+      expect(qBody.markdownSchedule.length).toBe(5);
+
+      // Reusing the SAME proof is rejected with 402 and NEVER calls settle() again!
+      const replayRes = await fetch(quoteUrl, {
+        headers: { 'PAYMENT-SIGNATURE': quoteProof.encodedHeader },
+      });
+      expect(replayRes.status).toBe(402);
+      const replayBody = (await replayRes.json()) as Record<string, unknown>;
+      expect(replayBody['reason']).toBe('reused_proof');
+      expect(settleCount).toBe(1);
+
+      // 2) Internal OUR_ACCOUNTS caller pays for /forecast
+      const internalProof = await buildSignedUsdcPaymentHeaderAsync({
+        payerAccountId: internalBuyerAccount,
+        payerKey: internalBuyerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountUsdcUnits: 50_000n,
+      });
+
+      const fRes = await fetch(`${baseUrl}/forecast?shop=${richShopLabel}&date=2026-12-07`, {
+        headers: { 'PAYMENT-SIGNATURE': internalProof.encodedHeader },
+      });
+      expect(fRes.status).toBe(200);
+      const fBody = (await fRes.json()) as Record<string, unknown>;
+      expect(fBody['sufficientHistory']).toBe(true);
+      expect(fBody['sampleCount']).toBe(6);
+
+      // Verify forecast-calls outbox events tagged outside vs internal
+      const outbox = await pool.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM ledger_outbox WHERE hcs_topic = 'forecast-calls' ORDER BY id ASC`,
+      );
+      const externalEvent = outbox.rows.find(
+        (r) => r.payload['payerAccount'] === outsideCallerAccount,
+      );
+      const internalEvent = outbox.rows.find(
+        (r) => r.payload['payerAccount'] === internalBuyerAccount,
+      );
+      expect(externalEvent?.payload['isInternal']).toBe(false);
+      expect(internalEvent?.payload['isInternal']).toBe(true);
+    });
+
+    it('runs standard x402 client for external shopper audit and pauses /quote & /forecast sales when double charge is reported', async () => {
+      if (!pool) throw new Error('pool missing');
+
+      const marketKey = PrivateKey.generateECDSA();
+      const signer = new HederaSigner({
+        accounts: {
+          market: { accountId: marketAccountId, privateKey: marketKey.toStringDer() },
+        },
+        perTxMaxTinybars: 100_000_000n,
+        perTxMaxUsdcUnits: 10_000_000n,
+        maxFeeBps: 500,
+        escrowPaused: false,
+      });
+      signer.allowDestinationWithHbarCap(SHOPPER_SERVICE_ACCOUNT_ID, SHOPPER_SERVICE_MAX_TINYBARS);
+
+      const hederaClient = Client.forTestnet();
+      hederaClient.setOperator(AccountId.fromString(marketAccountId), marketKey);
+
+      let callCount = 0;
+      const mockShopperFetch: typeof fetch = (input, init) => {
+        callCount += 1;
+        const hdrs = input instanceof Request ? input.headers : new Headers(init?.headers);
+        const paymentSig = hdrs.get('PAYMENT-SIGNATURE') ?? hdrs.get('X-PAYMENT');
+
+        if (!paymentSig) {
+          const pr = {
+            x402Version: 2 as const,
+            resource: {
+              url: 'https://shopper-service-xi.vercel.app/test',
+              description: 'x402 double-charge audit',
+              mimeType: 'application/json',
+            },
+            accepts: [
+              {
+                scheme: 'exact',
+                network: 'hedera:testnet' as const,
+                asset: '0.0.0',
+                amount: Hbar.fromTinybars('100000000').toTinybars().toString(),
+                payTo: SHOPPER_SERVICE_ACCOUNT_ID,
+                maxTimeoutSeconds: 120,
+                extra: {
+                  feePayer: '0.0.7162784',
+                  assetTransferMethod: 'cryptoTransfer',
+                },
+              },
+            ],
+          };
+          const prEncoded = Buffer.from(JSON.stringify(pr), 'utf8').toString('base64');
+          // Sanity check decode round-trip matches @x402/core
+          expect(decodePaymentRequiredHeader(prEncoded).x402Version).toBe(2);
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Payment Required' }), {
+              status: 402,
+              headers: {
+                'Content-Type': 'application/json',
+                'PAYMENT-REQUIRED': prEncoded,
+              },
+            }),
+          );
+        }
+
+        const settleHdr = encodePaymentResponseHeader({
+          success: true,
+          transaction: '0.0.11747969@1796501000.000000001',
+          network: 'hedera:testnet',
+          payer: marketAccountId,
+        });
+        expect(decodePaymentResponseHeader(settleHdr).transaction).toBeTruthy();
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              doubleCharge: true,
+              reason: 'Seller charged twice on retry with identical idempotency header',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                'PAYMENT-RESPONSE': settleHdr,
+              },
+            },
+          ),
+        );
+      };
+
+      try {
+        const audit = await runShopperDoubleChargeAudit({
+          quoteUrl: `${baseUrl}/quote?listPricePaise=10000&category=staples&dateType=best_before&expiryDate=2026-12-10`,
+          signer,
+          hederaClient,
+          writePool: pool,
+          fetchImpl: mockShopperFetch,
+        });
+
+        expect(callCount).toBe(2); // Initial 402 + @x402/fetch signed retry
+        expect(audit.doubleChargeDetected).toBe(true);
+        expect(audit.salesPaused).toBe(true);
+        expect(audit.paymentTxId).toBe('0.0.11747969@1796501000.000000001');
+
+        // Verify agent_decisions row + agent-decisions outbox event
+        const decisionRes = await pool.query<{ tool_call: string; outcome: string }>(
+          `SELECT tool_call, outcome FROM agent_decisions ORDER BY ts DESC LIMIT 1`,
+        );
+        expect(decisionRes.rows[0]?.tool_call).toBe('shopper_double_charge_audit');
+        expect(decisionRes.rows[0]?.outcome).toBe('pause_x402_sales');
+
+        const decisionOutbox = await pool.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM ledger_outbox WHERE hcs_topic = 'agent-decisions' ORDER BY id DESC LIMIT 1`,
+        );
+        expect(decisionOutbox.rows[0]?.payload['doubleChargeDetected']).toBe(true);
+        expect(decisionOutbox.rows[0]?.payload['reason']).toContain('charged twice');
+
+        // Verify BOTH /quote and /forecast now return 503 while paused
+        const pausedQuote = await fetch(
+          `${baseUrl}/quote?listPricePaise=10000&category=staples&dateType=best_before&expiryDate=2026-12-10`,
+        );
+        expect(pausedQuote.status).toBe(503);
+
+        const pausedForecast = await fetch(
+          `${baseUrl}/forecast?shop=${richShopLabel}&date=2026-12-07`,
+        );
+        expect(pausedForecast.status).toBe(503);
+      } finally {
+        hederaClient.close();
+      }
+    });
+  },
+);

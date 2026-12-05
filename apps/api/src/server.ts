@@ -12,6 +12,7 @@ import {
   lookupProductByGtin,
   type CreateBatchInput,
 } from './inventory/service.js';
+import type { X402Service } from './x402/service.js';
 
 const MAX_JSON_BODY_BYTES = 700_000;
 
@@ -29,16 +30,23 @@ const MIME_TYPES: Record<string, string> = {
 export interface AppServerOptions {
   writePool: Pool;
   readPool: Pool;
+  x402?: X402Service | undefined;
   webDistDir?: string | undefined;
   network?: string | undefined;
   nowMs?: (() => number) | undefined;
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(Buffer.byteLength(payload)),
+    ...(extraHeaders ?? {}),
   });
   res.end(payload);
 }
@@ -154,6 +162,29 @@ export function createAppServer(options: AppServerOptions): Server {
             nowFn(),
           );
           sendJson(res, 201, { batch });
+          return;
+        }
+
+        if (method === 'GET' && (url.pathname === '/forecast' || url.pathname === '/quote')) {
+          if (!options.x402) {
+            sendJson(res, 503, { error: 'x402 service not configured' });
+            return;
+          }
+          const host = typeof req.headers['host'] === 'string' ? req.headers['host'] : 'localhost';
+          const requestUrl = `${url.protocol}//${host}${req.url ?? url.pathname}`;
+          const result =
+            url.pathname === '/forecast'
+              ? await options.x402.handleForecastRequest({
+                  searchParams: url.searchParams,
+                  headers: req.headers,
+                  requestUrl,
+                })
+              : await options.x402.handleQuoteRequest({
+                  searchParams: url.searchParams,
+                  headers: req.headers,
+                  requestUrl,
+                });
+          sendJson(res, result.statusCode, result.body, result.headers);
           return;
         }
 

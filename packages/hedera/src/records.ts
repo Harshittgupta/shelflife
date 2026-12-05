@@ -145,8 +145,13 @@ export function summarizeRevenueAndCosts(
       continue;
     }
     const amount = BigInt(rawAmount);
-    if (record['type'] === 'fee' || record['type'] === 'forecast_call') {
+    if (record['type'] === 'fee') {
       revenueByAsset[asset] = (revenueByAsset[asset] ?? 0n) + amount;
+    } else if (record['type'] === 'forecast_call') {
+      const isInternal = record['isInternal'] === true || record['internal'] === true;
+      if (!isInternal) {
+        revenueByAsset[asset] = (revenueByAsset[asset] ?? 0n) + amount;
+      }
     } else if (record['type'] === 'cost') {
       costsByAsset[asset] = (costsByAsset[asset] ?? 0n) + amount;
     }

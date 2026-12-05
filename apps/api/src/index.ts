@@ -5,3 +5,5 @@ export * from './db/pool.js';
 export * from './db/transitions.js';
 export * from './inventory/service.js';
 export * from './server.js';
+export * from './x402/service.js';
+export * from './x402/shopper.js';

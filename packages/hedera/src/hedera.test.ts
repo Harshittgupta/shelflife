@@ -10,6 +10,8 @@ import {
   MirrorNodeClient,
   OutboxRelay,
   PiiLeakError,
+  SHOPPER_SERVICE_ACCOUNT_ID,
+  SHOPPER_SERVICE_MAX_TINYBARS,
   SignerPolicyError,
   assertNoPiiPayload,
   buildSaleHcsRecord,
@@ -48,6 +50,7 @@ function buildTestSigner(overrides?: {
   escrowPaused?: boolean;
   maxFeeBps?: number;
   perOrderMaxPaise?: number;
+  perTxMaxTinybars?: bigint;
 }) {
   const logs: SignerAuditEntry[] = [];
   const shopKey = PrivateKey.generateECDSA().toStringDer();
@@ -66,7 +69,7 @@ function buildTestSigner(overrides?: {
     treasuryAccountId: '0.0.2000',
     hcsSubmitKey: submitKey,
     hcsTopicIds: ['0.0.3001'],
-    perTxMaxTinybars: 100_000_000n, // 1 HBAR
+    perTxMaxTinybars: overrides?.perTxMaxTinybars ?? 100_000_000n, // 1 HBAR default
     perTxMaxUsdcUnits: 10_000_000n, // 10 USDC
     perOrderMaxPaise: overrides?.perOrderMaxPaise ?? 50_000,
     maxFeeBps: overrides?.maxFeeBps ?? 500,
@@ -368,6 +371,59 @@ describe('HederaSigner guardrails (§4.4 layer 2, §4.7)', () => {
     expect(toMirrorTransactionId('0.0.1003@1700000001.000000123')).toBe(
       '0.0.1003-1700000001-000000123',
     );
+  });
+
+  it('enforces 1 HBAR HBAR-only per-call cap for shopper account 0.0.11727234 and excludes internal forecast calls from revenue totals', () => {
+    const { signer } = buildTestSigner({ perTxMaxTinybars: 500_000_000n });
+    signer.allowDestinationWithHbarCap(SHOPPER_SERVICE_ACCOUNT_ID, SHOPPER_SERVICE_MAX_TINYBARS);
+
+    // 1 HBAR (100,000,000 tinybars) HBAR transfer succeeds
+    expect(() =>
+      signer.authorize({
+        requestingService: 'x402-client',
+        reason: 'shopper audit',
+        role: 'market',
+        txType: 'crypto_transfer',
+        destination: SHOPPER_SERVICE_ACCOUNT_ID,
+        asset: 'HBAR',
+        amountBaseUnits: SHOPPER_SERVICE_MAX_TINYBARS,
+      }),
+    ).not.toThrow();
+
+    // > 1 HBAR fails
+    expect(() =>
+      signer.authorize({
+        requestingService: 'x402-client',
+        reason: 'over cap shopper audit',
+        role: 'market',
+        txType: 'crypto_transfer',
+        destination: SHOPPER_SERVICE_ACCOUNT_ID,
+        asset: 'HBAR',
+        amountBaseUnits: SHOPPER_SERVICE_MAX_TINYBARS + 1n,
+      }),
+    ).toThrow(/per-call cap/);
+
+    // Non-HBAR (USDC) fails against HBAR-only allow-list
+    expect(() =>
+      signer.authorize({
+        requestingService: 'x402-client',
+        reason: 'wrong asset to shopper',
+        role: 'market',
+        txType: 'token_transfer',
+        destination: SHOPPER_SERVICE_ACCOUNT_ID,
+        asset: 'USDC',
+        tokenId: '0.0.429274',
+        amountBaseUnits: 50_000n,
+      }),
+    ).toThrow(/only for HBAR/);
+
+    // summarizeRevenueAndCosts excludes internal OUR_ACCOUNTS forecast calls while counting outside callers
+    const totals = summarizeRevenueAndCosts([
+      { type: 'forecast_call', asset: 'USDC', amount: '50000', isInternal: true },
+      { type: 'forecast_call', asset: 'USDC', amount: '50000', isInternal: false },
+      { type: 'fee', asset: 'USDC', amount: '1000' },
+    ]);
+    expect(totals.revenueByAsset['USDC']).toBe(51_000n);
   });
 });
 

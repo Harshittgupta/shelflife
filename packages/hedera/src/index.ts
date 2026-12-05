@@ -7,3 +7,4 @@ export * from './setup-accounts.js';
 export * from './setup-topics.js';
 export * from './setup-treasury.js';
 export * from './signer.js';
+export * from './x402-client.js';

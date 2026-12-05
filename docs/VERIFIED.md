@@ -258,3 +258,13 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 - **HCS `system_check` (`0.0.11748083`, `seq 1`, excluded from revenue totals):** `0.0.11747969@1796496128.769949702` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496128-769949702)
 - **UNRESOLVED / Follow-up:** Because Circle's testnet faucet had not yet delivered `0.0.429274` USDC to buyer `0.0.11747967`, the live **USDC settlement path** (explicit USDC association + funded USDC release/refund) still requires one live execution (`pnpm hedera:escrow-verify`) once testnet USDC arrives on `0.0.11747967`.
 - **Exclusion rule:** Any HCS record with `type: "system_check"` or `event: "hcs_relay_smoke_check"` is strictly excluded from all revenue/cost totals, dashboard aggregates, treasury calculations, and README figures (`isCountedLedgerRecord` / `summarizeRevenueAndCosts` in `packages/hedera/src/records.ts`).
+
+---
+
+## 10. External Shopper x402 Service (Hedera Testnet Double-Charge Audit)
+
+- **Endpoint URL:** `GET https://shopper-service-xi.vercel.app/test?url=<encoded /quote URL>`
+- **Pay-To Account:** `0.0.11727234` (Hedera testnet; external counterparty — **not** in `OUR_ACCOUNTS`, so incoming payments from `0.0.11727234` count as outside revenue)
+- **Protocol & Price:** `x402Version: 2`, `scheme: "exact"`, `network: "hedera:testnet"`, `1 HBAR` (`100,000,000` tinybars, `asset: "0.0.0"`) per test, settled through the shopper service's own facilitator (client built with `@x402/fetch` + `@x402/core/client` + `@x402/hedera`).
+- **Signer Guardrail:** `0.0.11727234` is allow-listed in `HederaSigner` **only for HBAR (`0.0.0`)** with a strict **per-call cap of `1 HBAR` (`100,000,000` tinybars)**.
+- **Date recorded:** 2026-12-06 (live HTTP call held until deployment of `shopper-service-xi.vercel.app` is confirmed by project owner).
