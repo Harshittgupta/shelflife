@@ -1,0 +1,21 @@
+#!/usr/bin/env sh
+# Blocks commits that contain .env files or key-shaped strings.
+
+if git diff --cached --name-only | grep -E '(^|/)\.env' | grep -v '\.env\.example$' >/dev/null; then
+  echo "pre-commit: refusing to commit a .env file"
+  exit 1
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact >/dev/null 2>&1 || gitleaks git --staged --redact || {
+    echo "pre-commit: gitleaks found a possible secret"
+    exit 1
+  }
+fi
+
+if git diff --cached -U0 | grep -E '^\+' | grep -iE '(-----BEGIN [A-Z ]*PRIVATE KEY|302[e]020100300506032b657004220420|303[0]020100300706052b8104000a04220420|(private|secret|key)[^\n]{0,20}(0x)?[a-fA-F0-9]{64})' >/dev/null; then
+  echo "pre-commit: possible private key in staged changes"
+  exit 1
+fi
+
+exit 0
