@@ -23,8 +23,8 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
 ## §4 Components
 
 ### §4.1 Inventory capture
-- [ ] Implement primary packet-scan intake (barcode lookup against `products` table, unknown product creation, OCR date proposal in editable field, explicit owner confirmation) and manual entry fallback with mandatory packet photo resized to ~200 KB and stored in Postgres (`§4.1`).
-  - **Acceptance test:** API + PWA tests verify batch creation fails without `photo_ref` or owner confirmation, stores `product_id`, `batch_id`, `expiry_date`, `date_type`, `quantity`, `shop_id`, `photo_ref`, `captured_by`, `captured_at`, and persists unknown barcodes to `products`.
+- [x] Implement primary packet-scan intake (barcode lookup against `products` table, unknown product creation, OCR date proposal in editable field, explicit owner confirmation) and manual entry fallback with mandatory packet photo resized to ~200 KB and stored in Postgres (`§4.1`).
+  - **Acceptance test:** API + PWA tests verify batch creation fails without `photo_ref` or owner confirmation, stores `product_id`, `batch_id`, `expiry_date`, `date_type`, `quantity`, `shop_id`, `photo_ref`, `captured_by`, `captured_at`, and persists unknown barcodes to `products`. *(Note: Barcode scanning requires HTTPS and `BarcodeDetector` is unavailable on iOS Safari, where manual barcode entry is the fallback; the "one real batch at a real shop" verification moves to Step 8 / `/p12-onboarding-handoff` after Render deploy, because a shop can only become active through onboarding.)*
 
 ### §4.2 Core backend
 - [ ] Implement Postgres schema, crash/restart-safe in-process scheduled loops (outbox relay, treasury controller, ENS updater, reconciliation), `GET /health` (no auth, no secrets), and idempotency keys on claim, payment, release, and refund endpoints in one modular service serving API + built PWA (`§4.2`, `§16`).
@@ -61,8 +61,8 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Sepolia integration test + unit tests verify subname resolution, Hedera address record encoding, and batched text record updates citing real HCS sequence numbers.
 
 ### §4.10 Shop onboarding (light)
-- [ ] Implement shop onboarding (name, FSSAI licence, UPI ID, floor-price bounds, category limits, manual team approval with `approved_by` and `approved_at`) and buyer verification (phone-verified households, team-verified organisations, API keys with spend caps for outside agents) (`§4.10`).
-  - **Acceptance test:** API tests reject listing attempts by non-active shops and verify outside agent API keys enforce configured spend caps.
+- [ ] Implement shop onboarding (name, FSSAI licence, UPI ID, floor-price bounds, category limits, manual team approval with `approved_by` and `approved_at`), **shop authentication** (login PIN or token issued on approval; `POST /batches` and every shop-side endpoint require it, scoped strictly to the shop's own data), and buyer verification (phone-verified households, team-verified organisations, API keys with spend caps for outside agents) (`§4.10`). Deploy to Render right after Step 8 (`/p12-onboarding-handoff`) and capture one real batch at a real shop.
+  - **Acceptance test:** API tests reject listing/batch attempts by non-active shops, reject unauthenticated requests and cross-shop access attempts (`401`/`403`), verify outside agent API keys enforce configured spend caps, and real-shop batch capture succeeds on Render after onboarding approval.
 
 ### §4.11 Handoff verification
 - [ ] Implement hashed one-time handoff code and QR issued after payment, shop scan + buyer confirmation, expiry-linked pickup window, automatic escrow refund or UPI dispute/shop flag on missed deadline, and photo-backed dispute resolution blocking release (`§4.11`).
