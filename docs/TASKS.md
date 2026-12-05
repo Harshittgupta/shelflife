@@ -39,7 +39,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Vitest + `fast-check` property tests prove policy engine blocks prices `< floor`, listings past expiry or inside handoff window, over-cap buyer claims, over-stock quantities, and unapproved cold-chain categories even under adversarial inputs.
 
 ### §4.5 Pricing engine
-- [ ] Implement deterministic monotonic discount curve `price(t) = max(floor, list_price * discount(t))`, parameter clamping/rejection against owner bounds, scheduled/event recomputation, and sell-through feedback with fallback reason string (`§4.5`).
+- [x] Implement deterministic monotonic discount curve `price(t) = max(floor, list_price * discount(t))`, parameter clamping/rejection against owner bounds, scheduled/event recomputation, and sell-through feedback with fallback reason string (`§4.5`).
   - **Acceptance test:** `fast-check` property tests prove `price(t)` is always `>= floor` and monotonically non-increasing as time-to-expiry shrinks; out-of-bounds LLM proposals are clamped/rejected; low-history feedback falls back to shop default with a non-empty reason string.
 
 ### §4.6 Money: two rails

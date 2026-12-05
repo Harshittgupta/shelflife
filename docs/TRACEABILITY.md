@@ -11,8 +11,8 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §4.1 Inventory capture | `apps/api`, `apps/web` | Packet scan & manual fallback validation tests | Planned |
 | §4.2 Core backend (Postgres, outbox, idempotency) | `apps/api` | Postgres transaction, outbox & idempotency tests | Planned |
 | §4.3 Agent runtime | `packages/agents` | Tool allow-list & `agent_decisions` logging tests | Planned |
-| §4.4 Policy engine and guardrails | `packages/policy` | Vitest + `fast-check` policy guardrail tests | Planned |
-| §4.5 Pricing engine | `packages/pricing` | Vitest + `fast-check` monotonicity & floor tests | Planned |
+| §4.4 Policy engine and guardrails | `packages/policy/src/index.ts` | `packages/policy/src/index.test.ts` (Layer 1) | In Progress (Layer 1 Done) |
+| §4.5 Pricing engine | `packages/pricing/src/index.ts` | `packages/pricing/src/index.test.ts` | Done |
 | §4.6 Money: Rail A (UPI direct) | `apps/api`, `apps/web` | UPI URI, reservation window & handoff tests | Planned |
 | §4.6 Money: Rail B (Hedera escrow) | `packages/escrow`, `packages/hedera` | Escrow state machine & Hedera testnet tests | Planned |
 | §4.7 Hedera layer & signer module | `packages/hedera` | Signer allow-list/caps tests & HCS Mirror tests | Planned |
@@ -26,7 +26,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §5 Core data model | `apps/api` (migrations & queries) | Postgres schema migration & constraint tests | Planned |
 | §6 Key flows | `apps/api`, `packages/*` | End-to-end flow integration tests | Planned |
 | §7 Security | `.githooks/pre-commit`, `apps/api`, `packages/hedera`, `packages/policy` | Prompt-injection, replay, rate-limit & hook tests | In Progress |
-| §8 Compliance and food safety | `packages/policy`, `packages/hedera`, `packages/ens` | Cold-chain, `use_by` margin & zero-PII tests | Planned |
+| §8 Compliance and food safety | `packages/policy/src/index.ts`, `packages/hedera`, `packages/ens` | `packages/policy/src/index.test.ts` (cold-chain & `use_by` margins) | In Progress |
 | §9 Reliability, observability and reconciliation | `apps/api`, `apps/web` | Correlation IDs, alerts & reconciliation diff tests | Planned |
 | §10 Stack & CI | `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.github/workflows/ci.yml` | CI lint, type-check & Vitest run with Postgres | In Progress |
 | §11 Build plan | `docs/TASKS.md`, `.agent/workflows/*` | Phase gate checklist completion | In Progress |
