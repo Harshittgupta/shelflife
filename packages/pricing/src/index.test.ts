@@ -4,6 +4,7 @@ import {
   adjustSteepnessFromSales,
   computePricePaise,
   evaluatePriceProposal,
+  validateShopPricingConfig,
   type PricingBounds,
   type PricingParams,
 } from './index.js';
@@ -54,6 +55,35 @@ describe('pricing engine — table-driven rules', () => {
     ).toBe(4000);
   });
 
+  it('rejects a shop config whose floor is above list price (even in clamp mode)', () => {
+    expect(validateShopPricingConfig(5001, 5000)).not.toBeNull();
+    expect(validateShopPricingConfig(5000, 5000)).toBeNull();
+
+    const invalidShopBounds: PricingBounds = {
+      ...DEFAULT_BOUNDS,
+      shopMinFloorPaise: 6000,
+    };
+    const res = evaluatePriceProposal(
+      { startDiscountBps: 1000, steepness: 100, floorPaise: 6000 },
+      invalidShopBounds,
+      'clamp',
+      5000,
+    );
+    expect(res.status).toBe('rejected');
+
+    expect(() =>
+      computePricePaise(
+        { startDiscountBps: 1000, steepness: 100, floorPaise: 6000 },
+        {
+          listPricePaise: 5000,
+          clearanceWindowMs: 3600_000,
+          delistAtMs: 2_000_000_000_000,
+          nowMs: 1_999_999_000_000,
+        },
+      ),
+    ).toThrow(RangeError);
+  });
+
   const proposalCases: ReadonlyArray<{
     name: string;
     proposal: PricingParams;
@@ -81,7 +111,7 @@ describe('pricing engine — table-driven rules', () => {
   ];
 
   it.each(proposalCases)('$name', ({ proposal, mode, expectedStatus }) => {
-    const res = evaluatePriceProposal(proposal, DEFAULT_BOUNDS, mode);
+    const res = evaluatePriceProposal(proposal, DEFAULT_BOUNDS, mode, 10_000);
     expect(res.status).toBe(expectedStatus);
   });
 
@@ -118,13 +148,14 @@ describe('pricing engine — property tests', () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 100, max: 1_000_000 }),
-        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.integer({ min: 1, max: 10_000 }),
         fc.integer({ min: 0, max: 9500 }),
         fc.integer({ min: 1, max: 1000 }),
         fc.integer({ min: 1000, max: 100_000_000 }),
         fc.integer({ min: 0, max: 100_000_000 }),
         fc.integer({ min: 0, max: 100_000_000 }),
-        (listPricePaise, floorPaise, startDiscountBps, steepness, windowMs, offsetA, offsetB) => {
+        (listPricePaise, floorBps, startDiscountBps, steepness, windowMs, offsetA, offsetB) => {
+          const floorPaise = Math.max(1, Math.floor((listPricePaise * floorBps) / 10_000));
           const delistAtMs = 2_000_000_000_000;
           const startMs = delistAtMs - windowMs;
           const t1 = startMs + Math.min(offsetA, offsetB);
@@ -172,6 +203,7 @@ describe('pricing engine — property tests', () => {
             { startDiscountBps, steepness, floorPaise },
             DEFAULT_BOUNDS,
             mode,
+            10_000,
           );
 
           if (isOutOfBounds) {

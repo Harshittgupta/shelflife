@@ -10,7 +10,7 @@ export interface PolicyConfig {
   bestBeforeDelistBeforeExpiryMs: number;
   /** Minimum remaining handoff window before expiry for `best_before` batches (ms). */
   bestBeforeMinHandoffWindowMs: number;
-  /** Categories requiring explicit shop cold-chain approval (§8). */
+  /** Categories requiring explicit shop cold-chain approval (§8, §4.14). */
   coldChainCategories: readonly string[];
   /** Globally excluded categories (§4.4). */
   excludedCategories: readonly string[];
@@ -19,30 +19,41 @@ export interface PolicyConfig {
 }
 
 export const HOUR_MS = 60 * 60 * 1000;
+/** Fixed UTC+05:30 offset for Asia/Kolkata (IST has no daylight saving time). */
+export const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+
+export const DEFAULT_COLD_CHAIN_CATEGORIES: readonly string[] = [
+  'dairy',
+  'meat',
+  'frozen',
+  'paneer',
+  'eggs',
+];
 
 export const DEFAULT_POLICY_CONFIG: PolicyConfig = {
   useByDelistBeforeExpiryMs: 24 * HOUR_MS,
   useByMinHandoffWindowMs: 12 * HOUR_MS,
   bestBeforeDelistBeforeExpiryMs: 6 * HOUR_MS,
   bestBeforeMinHandoffWindowMs: 2 * HOUR_MS,
-  coldChainCategories: ['dairy', 'meat'],
+  coldChainCategories: DEFAULT_COLD_CHAIN_CATEGORIES,
   excludedCategories: [],
 };
 
 export interface PolicyViolation {
   code:
-  | 'INVALID_CONFIG'
-  | 'INVALID_INPUT'
-  | 'SHOP_NOT_ACTIVE'
-  | 'CATEGORY_EXCLUDED'
-  | 'COLD_CHAIN_NOT_APPROVED'
-  | 'PAST_EXPIRY'
-  | 'INSIDE_DELIST_WINDOW'
-  | 'INSIDE_HANDOFF_WINDOW'
-  | 'PRICE_BELOW_FLOOR'
-  | 'INSUFFICIENT_STOCK'
-  | 'ORDER_EXCEEDS_MAX'
-  | 'BUYER_DAILY_CAP_EXCEEDED';
+    | 'INVALID_CONFIG'
+    | 'INVALID_INPUT'
+    | 'FLOOR_ABOVE_LIST_PRICE'
+    | 'SHOP_NOT_ACTIVE'
+    | 'CATEGORY_EXCLUDED'
+    | 'COLD_CHAIN_NOT_APPROVED'
+    | 'PAST_EXPIRY'
+    | 'INSIDE_DELIST_WINDOW'
+    | 'INSIDE_HANDOFF_WINDOW'
+    | 'PRICE_BELOW_FLOOR'
+    | 'INSUFFICIENT_STOCK'
+    | 'ORDER_EXCEEDS_MAX'
+    | 'BUYER_DAILY_CAP_EXCEEDED';
   message: string;
 }
 
@@ -55,10 +66,15 @@ export interface ListingPolicyInput {
   shopExcludedCategories?: readonly string[] | undefined;
   category: string;
   dateType: DateType;
-  expiryAtMs: number;
+  /** Expiry timestamp in epoch ms (or YYYY-MM-DD parsed at 00:00 Asia/Kolkata). */
+  expiryAtMs?: number | undefined;
+  /** Printed YYYY-MM-DD expiry date; interpreted conservatively as 00:00 Asia/Kolkata (§4.14). */
+  expiryDate?: string | undefined;
   nowMs: number;
   /** Optional explicit pickup deadline for a reservation/order. */
   pickupDeadlineMs?: number | undefined;
+  /** Optional shop list price in paise; if set, floorPaise must not exceed it. */
+  listPricePaise?: number | undefined;
   pricePaise: number;
   floorPaise: number;
   availableQty: number;
@@ -68,6 +84,8 @@ export interface ClaimPolicyInput extends ListingPolicyInput {
   qty: number;
   buyerDailyCapPaise: number;
   buyerSpentTodayPaise: number;
+  /** IST calendar day (`YYYY-MM-DD`) when `buyerSpentTodayPaise` was accumulated; resets on new IST day. */
+  buyerSpentDayIst?: string | undefined;
 }
 
 function normalizeCategory(value: string): string {
@@ -80,6 +98,38 @@ function isNonNegSafeInt(n: number): boolean {
 
 function isPosSafeInt(n: number): boolean {
   return Number.isSafeInteger(n) && n > 0;
+}
+
+/**
+ * Parse a printed `YYYY-MM-DD` date conservatively as `00:00:00.000 Asia/Kolkata` (UTC+05:30).
+ * Throws `RangeError` if the string is not a valid calendar date.
+ */
+export function parseIstExpiryDateMs(dateStr: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) {
+    throw new RangeError(`Invalid YYYY-MM-DD expiry date: "${dateStr}"`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcMidnight = Date.UTC(year, month - 1, day);
+  const check = new Date(utcMidnight);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    throw new RangeError(`Non-existent calendar date: "${dateStr}"`);
+  }
+  return utcMidnight - IST_OFFSET_MS;
+}
+
+/** Return the `YYYY-MM-DD` calendar date in `Asia/Kolkata` for an epoch ms timestamp. */
+export function getIstCalendarDay(epochMs: number): string {
+  if (!isNonNegSafeInt(epochMs)) {
+    throw new RangeError('epochMs must be a non-negative safe integer');
+  }
+  return new Date(epochMs + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 /** Validate policy configuration invariants (§8 use_by stricter than best_before). */
@@ -148,24 +198,55 @@ export function getShelfMargins(
   };
 }
 
+function resolveExpiryAtMs(input: ListingPolicyInput): number | null {
+  if (input.expiryDate !== undefined) {
+    try {
+      return parseIstExpiryDateMs(input.expiryDate);
+    } catch {
+      return null;
+    }
+  }
+  if (input.expiryAtMs !== undefined && isNonNegSafeInt(input.expiryAtMs)) {
+    return input.expiryAtMs;
+  }
+  return null;
+}
+
 function collectListingViolations(
   input: ListingPolicyInput,
   config: PolicyConfig,
 ): PolicyViolation[] {
   const reasons: PolicyViolation[] = validatePolicyConfig(config);
+  const expiryAtMs = resolveExpiryAtMs(input);
 
   if (
+    expiryAtMs === null ||
     !isNonNegSafeInt(input.nowMs) ||
-    !isNonNegSafeInt(input.expiryAtMs) ||
     !isPosSafeInt(input.floorPaise) ||
     !isPosSafeInt(input.pricePaise) ||
     !isNonNegSafeInt(input.availableQty)
   ) {
     reasons.push({
       code: 'INVALID_INPUT',
-      message: 'Timestamps, prices (positive integer paise), and stock must be valid integers',
+      message: 'Timestamps, expiry, prices (positive integer paise), and stock must be valid',
     });
     return reasons;
+  }
+
+  if (input.listPricePaise !== undefined) {
+    if (!isPosSafeInt(input.listPricePaise)) {
+      reasons.push({
+        code: 'INVALID_INPUT',
+        message: 'listPricePaise must be a positive safe integer',
+      });
+      return reasons;
+    }
+    if (input.floorPaise > input.listPricePaise) {
+      reasons.push({
+        code: 'FLOOR_ABOVE_LIST_PRICE',
+        message: `Floor ${String(input.floorPaise)} paise exceeds list price ${String(input.listPricePaise)} paise`,
+      });
+    }
   }
 
   if (input.shopStatus !== 'active') {
@@ -210,7 +291,7 @@ function collectListingViolations(
   }
 
   const { delistBeforeExpiryMs, minHandoffWindowMs } = getShelfMargins(input.dateType, config);
-  const remainingMs = input.expiryAtMs - input.nowMs;
+  const remainingMs = expiryAtMs - input.nowMs;
 
   if (remainingMs <= 0) {
     reasons.push({
@@ -238,7 +319,7 @@ function collectListingViolations(
         code: 'INSIDE_HANDOFF_WINDOW',
         message: 'Pickup deadline must be in the future',
       });
-    } else if (input.expiryAtMs - input.pickupDeadlineMs < minHandoffWindowMs) {
+    } else if (expiryAtMs - input.pickupDeadlineMs < minHandoffWindowMs) {
       reasons.push({
         code: 'INSIDE_HANDOFF_WINDOW',
         message: 'Pickup deadline falls inside minimum handoff margin before expiry',
@@ -268,7 +349,8 @@ export function evaluateClaimPolicy(
   if (
     !isPosSafeInt(input.qty) ||
     !isNonNegSafeInt(input.buyerDailyCapPaise) ||
-    !isNonNegSafeInt(input.buyerSpentTodayPaise)
+    !isNonNegSafeInt(input.buyerSpentTodayPaise) ||
+    !isNonNegSafeInt(input.nowMs)
   ) {
     reasons.push({
       code: 'INVALID_INPUT',
@@ -301,7 +383,14 @@ export function evaluateClaimPolicy(
     });
   }
 
-  const projectedSpend = BigInt(input.buyerSpentTodayPaise) + totalBig;
+  // Daily spend cap uses the Asia/Kolkata (IST) calendar day (§4.14).
+  const currentIstDay = getIstCalendarDay(input.nowMs);
+  const effectiveSpentToday =
+    input.buyerSpentDayIst !== undefined && input.buyerSpentDayIst !== currentIstDay
+      ? 0
+      : input.buyerSpentTodayPaise;
+
+  const projectedSpend = BigInt(effectiveSpentToday) + totalBig;
   if (projectedSpend > BigInt(input.buyerDailyCapPaise)) {
     reasons.push({
       code: 'BUYER_DAILY_CAP_EXCEEDED',

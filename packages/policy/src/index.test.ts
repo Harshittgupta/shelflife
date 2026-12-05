@@ -1,11 +1,14 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_COLD_CHAIN_CATEGORIES,
   DEFAULT_POLICY_CONFIG,
   HOUR_MS,
   evaluateClaimPolicy,
   evaluateListingPolicy,
+  getIstCalendarDay,
   getShelfMargins,
+  parseIstExpiryDateMs,
   validatePolicyConfig,
   type ClaimPolicyInput,
   type ListingPolicyInput,
@@ -52,6 +55,152 @@ describe('policy engine — table-driven rules', () => {
       bestBeforeDelistBeforeExpiryMs: 6 * HOUR_MS,
     };
     expect(validatePolicyConfig(invalidConfig).some((v) => v.code === 'INVALID_CONFIG')).toBe(true);
+  });
+
+  it('defaults cold-chain categories to dairy, meat, frozen, paneer, eggs and excludes newly configured ones', () => {
+    expect(DEFAULT_COLD_CHAIN_CATEGORIES).toEqual(['dairy', 'meat', 'frozen', 'paneer', 'eggs']);
+
+    for (const cat of DEFAULT_COLD_CHAIN_CATEGORIES) {
+      const blocked = evaluateListingPolicy(
+        baseListing({
+          category: cat,
+          shopColdChainApproved: false,
+          dateType: 'use_by',
+          expiryAtMs: NOW + 30 * HOUR_MS,
+        }),
+      );
+      expect(blocked.allowed).toBe(false);
+      expect(blocked.reasons.some((r) => r.code === 'COLD_CHAIN_NOT_APPROVED')).toBe(true);
+    }
+
+    const customConfig: PolicyConfig = {
+      ...DEFAULT_POLICY_CONFIG,
+      coldChainCategories: [...DEFAULT_COLD_CHAIN_CATEGORIES, 'seafood'],
+    };
+    const customBlocked = evaluateListingPolicy(
+      baseListing({
+        category: 'Seafood',
+        shopColdChainApproved: false,
+        dateType: 'use_by',
+        expiryAtMs: NOW + 30 * HOUR_MS,
+      }),
+      customConfig,
+    );
+    expect(customBlocked.allowed).toBe(false);
+    expect(customBlocked.reasons.some((r) => r.code === 'COLD_CHAIN_NOT_APPROVED')).toBe(true);
+
+    const customAllowed = evaluateListingPolicy(
+      baseListing({
+        category: 'Seafood',
+        shopColdChainApproved: true,
+        dateType: 'use_by',
+        expiryAtMs: NOW + 30 * HOUR_MS,
+      }),
+      customConfig,
+    );
+    expect(customAllowed.allowed).toBe(true);
+  });
+
+  it('interprets printed expiry dates conservatively as 00:00 Asia/Kolkata (IST)', () => {
+    // 2026-12-06 00:00:00 IST == 2026-12-05 18:30:00 UTC
+    const expiryMs = parseIstExpiryDateMs('2026-12-06');
+    expect(expiryMs).toBe(Date.parse('2026-12-05T18:30:00.000Z'));
+
+    // At 18:29:59.999Z (23:59:59.999 IST Dec 5) -> 1ms before expiry -> still PAST/INSIDE_DELIST
+    // At 18:30:00.000Z (00:00:00.000 IST Dec 6) -> PAST_EXPIRY (even though UTC date is still Dec 5!)
+    const atIstMidnight = evaluateListingPolicy(
+      baseListing({
+        expiryAtMs: undefined,
+        expiryDate: '2026-12-06',
+        nowMs: Date.parse('2026-12-05T18:30:00.000Z'),
+      }),
+    );
+    expect(atIstMidnight.allowed).toBe(false);
+    expect(atIstMidnight.reasons.some((r) => r.code === 'PAST_EXPIRY')).toBe(true);
+
+    // 7 hours before 00:00 IST Dec 6 = 2026-12-05T11:30:00.000Z -> valid for best_before (6h cutoff)
+    const beforeIstCutoff = evaluateListingPolicy(
+      baseListing({
+        expiryAtMs: undefined,
+        expiryDate: '2026-12-06',
+        dateType: 'best_before',
+        nowMs: Date.parse('2026-12-05T11:30:00.000Z'),
+      }),
+    );
+    expect(beforeIstCutoff.allowed).toBe(true);
+
+    // 5 hours before 00:00 IST Dec 6 = 2026-12-05T13:30:00.000Z -> inside 6h delist window
+    const insideIstCutoff = evaluateListingPolicy(
+      baseListing({
+        expiryAtMs: undefined,
+        expiryDate: '2026-12-06',
+        dateType: 'best_before',
+        nowMs: Date.parse('2026-12-05T13:30:00.000Z'),
+      }),
+    );
+    expect(insideIstCutoff.allowed).toBe(false);
+    expect(insideIstCutoff.reasons.some((r) => r.code === 'INSIDE_DELIST_WINDOW')).toBe(true);
+  });
+
+  it('tracks buyer daily spend cap by IST calendar day boundary (18:30Z)', () => {
+    const beforeIstMidnight = Date.parse('2026-12-05T18:29:59.999Z'); // 23:59:59.999 IST Dec 5
+    const atIstMidnight = Date.parse('2026-12-05T18:30:00.000Z'); // 00:00:00.000 IST Dec 6
+    const afterUtcMidnight = Date.parse('2026-12-06T00:00:00.000Z'); // 05:30:00.000 IST Dec 6
+
+    expect(getIstCalendarDay(beforeIstMidnight)).toBe('2026-12-05');
+    expect(getIstCalendarDay(atIstMidnight)).toBe('2026-12-06');
+    expect(getIstCalendarDay(afterUtcMidnight)).toBe('2026-12-06');
+
+    const expiryMs = parseIstExpiryDateMs('2026-12-08');
+
+    // Same IST day (2026-12-05 23:59:59.999 IST): previous 18,000 + 3,000 > 20,000 cap -> rejected
+    const sameIstDay = evaluateClaimPolicy(
+      baseClaim({
+        expiryAtMs: expiryMs,
+        nowMs: beforeIstMidnight,
+        qty: 1,
+        pricePaise: 3000,
+        floorPaise: 2000,
+        buyerDailyCapPaise: 20_000,
+        buyerSpentTodayPaise: 18_000,
+        buyerSpentDayIst: '2026-12-05',
+      }),
+    );
+    expect(sameIstDay.allowed).toBe(false);
+    expect(sameIstDay.reasons.some((r) => r.code === 'BUYER_DAILY_CAP_EXCEEDED')).toBe(true);
+
+    // 1 ms later at 18:30:00.000Z (00:00:00 IST Dec 6): IST day rolled over -> cap resets -> allowed
+    const nextIstDay = evaluateClaimPolicy(
+      baseClaim({
+        expiryAtMs: expiryMs,
+        nowMs: atIstMidnight,
+        qty: 1,
+        pricePaise: 3000,
+        floorPaise: 2000,
+        buyerDailyCapPaise: 20_000,
+        buyerSpentTodayPaise: 18_000,
+        buyerSpentDayIst: '2026-12-05',
+      }),
+    );
+    expect(nextIstDay.allowed).toBe(true);
+
+    // At 00:00Z (05:30 IST Dec 6), spending from 18:30Z (00:00 IST Dec 6) is STILL same IST day -> rejected
+    const utcMidnightSameIstDay = evaluateClaimPolicy(
+      baseClaim({
+        expiryAtMs: expiryMs,
+        nowMs: afterUtcMidnight,
+        qty: 1,
+        pricePaise: 3000,
+        floorPaise: 2000,
+        buyerDailyCapPaise: 20_000,
+        buyerSpentTodayPaise: 18_000,
+        buyerSpentDayIst: '2026-12-06',
+      }),
+    );
+    expect(utcMidnightSameIstDay.allowed).toBe(false);
+    expect(utcMidnightSameIstDay.reasons.some((r) => r.code === 'BUYER_DAILY_CAP_EXCEEDED')).toBe(
+      true,
+    );
   });
 
   const listingCases: ReadonlyArray<{
@@ -104,6 +253,12 @@ describe('policy engine — table-driven rules', () => {
       input: baseListing({ pricePaise: 2999, floorPaise: 3000 }),
       expectedAllowed: false,
       expectedCode: 'PRICE_BELOW_FLOOR',
+    },
+    {
+      name: 'rejects shop listing where floor exceeds list price',
+      input: baseListing({ listPricePaise: 4000, floorPaise: 4500, pricePaise: 4500 }),
+      expectedAllowed: false,
+      expectedCode: 'FLOOR_ABOVE_LIST_PRICE',
     },
     {
       name: 'approves listing exactly at floor price',

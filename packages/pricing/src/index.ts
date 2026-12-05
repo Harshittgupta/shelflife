@@ -61,6 +61,23 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/** Validate shop pricing configuration against list price (§4.4, §4.5). */
+export function validateShopPricingConfig(
+  shopMinFloorPaise: number,
+  listPricePaise: number,
+): string | null {
+  if (!Number.isSafeInteger(shopMinFloorPaise) || shopMinFloorPaise <= 0) {
+    return 'shopMinFloorPaise must be a positive safe integer';
+  }
+  if (!Number.isSafeInteger(listPricePaise) || listPricePaise <= 0) {
+    return 'listPricePaise must be a positive safe integer';
+  }
+  if (shopMinFloorPaise > listPricePaise) {
+    return `shopMinFloorPaise ${String(shopMinFloorPaise)} cannot exceed listPricePaise ${String(listPricePaise)}`;
+  }
+  return null;
+}
+
 /**
  * Deterministic monotonic pricing curve (§4.5):
  *   price(t) = max(floor, list_price * discount(t))
@@ -73,6 +90,9 @@ export function computePricePaise(params: PricingParams, ctx: PricingContext): n
   assertNonNegSafeInt(ctx.nowMs, 'nowMs');
   assertPosSafeInt(params.floorPaise, 'floorPaise');
   assertPosSafeInt(params.steepness, 'steepness');
+  if (params.floorPaise > ctx.listPricePaise) {
+    throw new RangeError('floorPaise cannot exceed listPricePaise');
+  }
   if (
     !Number.isSafeInteger(params.startDiscountBps) ||
     params.startDiscountBps < 0 ||
@@ -103,6 +123,7 @@ export function evaluatePriceProposal(
   proposal: PricingParams,
   bounds: PricingBounds,
   mode: ProposalMode = 'clamp',
+  listPricePaise?: number,
 ): ProposalResult {
   const reasons: string[] = [];
 
@@ -122,6 +143,13 @@ export function evaluatePriceProposal(
     return { status: 'rejected', params: null, reasons: ['Invalid pricing bounds'] };
   }
 
+  if (listPricePaise !== undefined) {
+    const configErr = validateShopPricingConfig(bounds.shopMinFloorPaise, listPricePaise);
+    if (configErr !== null) {
+      return { status: 'rejected', params: null, reasons: [configErr] };
+    }
+  }
+
   if (
     !Number.isSafeInteger(proposal.startDiscountBps) ||
     !Number.isSafeInteger(proposal.steepness) ||
@@ -133,6 +161,12 @@ export function evaluatePriceProposal(
       params: null,
       reasons: ['Proposal parameters must be valid integers with positive floorPaise'],
     };
+  }
+
+  if (listPricePaise !== undefined && proposal.floorPaise > listPricePaise) {
+    reasons.push(
+      `floorPaise ${String(proposal.floorPaise)} exceeds listPricePaise ${String(listPricePaise)}`,
+    );
   }
 
   if (
@@ -162,6 +196,10 @@ export function evaluatePriceProposal(
     return { status: 'rejected', params: null, reasons };
   }
 
+  const clampedFloor = Math.max(proposal.floorPaise, bounds.shopMinFloorPaise);
+  const boundedFloor =
+    listPricePaise !== undefined ? Math.min(clampedFloor, listPricePaise) : clampedFloor;
+
   return {
     status: 'clamped',
     params: {
@@ -171,7 +209,7 @@ export function evaluatePriceProposal(
         bounds.maxStartDiscountBps,
       ),
       steepness: clampInt(proposal.steepness, bounds.minSteepness, bounds.maxSteepness),
-      floorPaise: Math.max(proposal.floorPaise, bounds.shopMinFloorPaise),
+      floorPaise: boundedFloor,
     },
     reasons,
   };

@@ -386,9 +386,13 @@ reflect conservative prototype settings (not regulatory advice):
 5. **Fee parameters:** `FEE_DEFAULT_BPS=200`, `MIN_FEE_BPS=100`, `MAX_FEE_BPS=500`,
    `FEE_STEP_BPS=50`, `FEE_MIN_INTERVAL_MINUTES=30`.
 6. **Food safety & payment windows (conservative prototype defaults):**
+   - Printed expiry dates (`YYYY-MM-DD`) are interpreted conservatively as
+     `00:00 Asia/Kolkata` (`IST`, UTC+05:30).
+   - Per-buyer daily spend caps reset on the `Asia/Kolkata` (`IST`) calendar day.
    - `use_by`: delist `24 h` before expiry; pickup must finish `12 h` before expiry.
    - `best_before`: delist `6 h` before expiry; pickup must finish `2 h` before expiry.
-   - Cold-chain categories excluded unless the shop has the approved flag.
+   - Cold-chain categories (configurable, defaulting to `dairy`, `meat`, `frozen`,
+     `paneer`, `eggs`) are excluded unless the shop has the approved flag.
    - `UPI_PAYMENT_WINDOW_MINUTES=15`.
 7. **HCS & oversized payloads:** One shared `HCS_SUBMIT_KEY` for all six topics,
    held only by the outbox relay. Oversized payloads are stored in Postgres table
