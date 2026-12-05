@@ -14,7 +14,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §4.4 Policy engine and guardrails | `packages/policy/src/index.ts` | `packages/policy/src/index.test.ts` (Layer 1) | In Progress (Layer 1 Done) |
 | §4.5 Pricing engine | `packages/pricing/src/index.ts` | `packages/pricing/src/index.test.ts` | Done |
 | §4.6 Money: Rail A (UPI direct) | `apps/api`, `apps/web` | UPI URI, reservation window & handoff tests | Planned |
-| §4.6 Money: Rail B (Hedera escrow) | `packages/escrow`, `packages/hedera` | Escrow state machine & Hedera testnet tests | Planned |
+| §4.6 Money: Rail B (Hedera escrow) | `packages/escrow/src/` (`state-machine.ts`, `service.ts`), `packages/hedera` | `packages/escrow/src/escrow.test.ts` | In Progress (Part a state machine & DB done) |
 | §4.7 Hedera layer & signer module | `packages/hedera/src/` (`signer.ts`, `publisher.ts`, `relay.ts`, `mirror.ts`, `alerts.ts`, `records.ts`, `setup-*.ts`) | `packages/hedera/src/hedera.test.ts`, `setup-accounts.test.ts`, live testnet `publish-verify.ts` | Done |
 | §4.8 Forecast service behind x402 | `apps/api`, `packages/agents`, `packages/hedera` | HTTP 402 handshake & Mirror Node verify tests | Planned |
 | §4.9 ENS identity (ENSv2 on Sepolia) | `packages/ens` | Sepolia ENSv2 subname & record update tests | Planned |

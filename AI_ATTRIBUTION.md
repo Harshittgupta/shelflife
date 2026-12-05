@@ -13,3 +13,5 @@ ENS) was used for code generation. Every change was reviewed by the team before 
 | Phase 5 (`p07-hedera-hcs`, core) | `packages/hedera/src/{signer,records,publisher,relay,mirror,alerts,setup-treasury,setup-topics,publish-verify,index}.ts`, `packages/hedera/src/hedera.test.ts`, `docs/TRACEABILITY.md`, `docs/TASKS.md`, `package.json` | Gemini 4 Hydrogen (Antigravity) | |
 
 | Phase 6 (`p04-inventory`) | `apps/api/src/{server,main,index}.ts`, `apps/api/src/inventory/{service,inventory.test}.ts`, `apps/web/{index.html,vite.config.ts,public/*}`, `apps/web/src/*`, `docs/TRACEABILITY.md`, `package.json`, `eslint.config.mjs` | Gemini 4 Hydrogen (Antigravity) | |
+
+| Phase 7, part a (`p06-escrow-native`) | `packages/escrow/package.json`, `packages/escrow/src/{state-machine,service,escrow.test,index}.ts`, `docs/TRACEABILITY.md`, `pnpm-lock.yaml` | Gemini 4 Hydrogen (Antigravity) | |
