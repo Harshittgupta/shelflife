@@ -82,7 +82,8 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
   - **JavaScript SDK:** Official Hedera docs instruct new JS/TS code to import from `@hiero-ledger/sdk` (replacing `@hashgraph/sdk`).
   - **2-of-3 Threshold keys:** `KeyList` accepts Ed25519 or ECDSA public keys and a threshold `N` of `M` (e.g., 2 of 3). Any transaction requiring the account's key fails with `INVALID_SIGNATURE` unless at least `N` keys sign.
   - **Atomicity of `TransferTransaction`:** A single `TransferTransaction` can debit/credit HBAR and HTS fungible tokens across multiple accounts atomically (all legs succeed or none do; net HBAR adjustments must sum to zero, and every debited account's threshold key must sign).
-  - **`maxAutomaticTokenAssociations`:** Configurable on `AccountCreateTransaction` (and updatable later). `0` disables auto-association; a positive integer up to `5000` (or `-1` for unlimited auto-associations) lets the account automatically associate upon receiving HTS tokens like USDC without a separate `TokenAssociateTransaction`.
+  - **`maxAutomaticTokenAssociations`:** Configurable on `AccountCreateTransaction` (and updatable later). `0` disables auto-association; a positive integer up to `5000` (or `-1` for unlimited auto-associations) lets the account automatically associate upon receiving HTS tokens like USDC without a separate `TokenAssociateTransaction`. Setting `0` on `AccountCreateTransaction` plus explicitly associating only USDC `0.0.429274` ensures transfers of any other HTS token fail with `TOKEN_NOT_ASSOCIATED_TO_ACCOUNT`.
+  - **`TokenAssociateTransaction` signature requirements:** Associating token(s) to an account via `TokenAssociateTransaction` (`setAccountId()`, `setTokenIds([...])`) requires: (1) the key of the account being associated (for our 2-of-3 escrow `KeyList`, any 2 of `shop`, `buyer`, `arbiter`), and (2) the transaction fee payer account key (`market` when `market` pays the fee). Errors: `TOKEN_ALREADY_ASSOCIATED_TO_ACCOUNT` if repeated, `TOKEN_NOT_ASSOCIATED_TO_ACCOUNT` if a different unassociated token is sent.
   - **`AccountDeleteTransaction`:** Deletes an account and sends leftover HBAR to the beneficiary specified with `setTransferAccountId()`, signed by the deleted account's key (missing beneficiary causes `ACCOUNT_ID_DOES_NOT_EXIST`). Before deletion/dissociation, HTS token balances must be zero (`TRANSACTION_REQUIRES_ZERO_TOKEN_BALANCES`), so all USDC must be transferred out first.
   - **Balance lookup deprecation:** `AccountBalanceQuery` stopped working in consensus node release `v0.77`; query balances via the Mirror Node REST API (`/api/v1/balances` or `/api/v1/accounts/{id}`).
 - **Source URLs:**
@@ -91,6 +92,7 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
   - https://docs.hedera.com/native/transactions/multisig.md
   - https://docs.hedera.com/native/accounts/transfer.md
   - https://docs.hedera.com/native/tokens/transfer.md
+  - https://docs.hedera.com/native/tokens/associate.md
   - https://docs.hedera.com/native/tokens/atomic-swaps.md
   - https://docs.hedera.com/native/accounts/delete.md
   - https://docs.hedera.com/learn/core-concepts/accounts/account-properties.md

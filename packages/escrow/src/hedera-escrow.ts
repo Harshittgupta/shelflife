@@ -3,6 +3,7 @@ import {
   AccountId,
   Hbar,
   KeyList,
+  TokenAssociateTransaction,
   TransactionId,
   TransferTransaction,
   type Client,
@@ -12,6 +13,7 @@ import {
   HederaSigner,
   SignerPolicyError,
   TESTNET_USDC_TOKEN_ID,
+  toMirrorTransactionId,
   type MirrorNodeClient,
   type MirrorTransaction,
 } from '@shelflife/hedera';
@@ -21,7 +23,12 @@ import {
   type EscrowAsset,
   type EscrowResolutionOutcome,
 } from './state-machine.js';
-import type { EscrowRecord, EscrowService, EscrowTransitionResult } from './service.js';
+import type {
+  EscrowRecord,
+  EscrowService,
+  EscrowTransitionResult,
+  PendingEscrowTxOp,
+} from './service.js';
 
 export interface EscrowFeeSplit {
   feeAmount: bigint;
@@ -65,10 +72,15 @@ export interface HederaEscrowTransport {
     transactionId: string;
     feeChargedTinybars: bigint;
   }>;
+  submitTokenAssociate(tx: TokenAssociateTransaction): Promise<{
+    transactionId: string;
+    feeChargedTinybars: bigint;
+  }>;
   submitTransfer(tx: TransferTransaction): Promise<{
     transactionId: string;
   }>;
   fetchAccountTransactions(accountId: string): Promise<MirrorTransaction[]>;
+  fetchTransactionById(transactionId: string): Promise<MirrorTransaction[]>;
 }
 
 /** Structural subset of `EscrowService` required by `HederaEscrowCoordinator`. */
@@ -83,6 +95,8 @@ export type EscrowStore = Pick<
   | 'resolveDispute'
   | 'logFundingRejectedRefund'
   | 'recordEscrowCreationCost'
+  | 'savePendingTransferTx'
+  | 'getOrderContext'
   | 'getEscrowWithDeadline'
 >;
 
@@ -120,17 +134,17 @@ export function computeEscrowFeeSplit(amountBaseUnits: bigint, feeBps: number): 
 
 /**
  * Build a 2-of-3 threshold-key `AccountCreateTransaction` (`shop`, `buyer`, `arbiter`)
- * with automatic token associations enabled (`>= 1`) for testnet USDC (`0.0.429274`).
+ * with `maxAutomaticTokenAssociations = 0` so unassociated tokens can never be received.
  */
 export function buildCreateEscrowTransaction(input: {
   signer: HederaSigner;
   initialBalanceTinybars?: bigint | undefined;
   maxAutomaticTokenAssociations?: number | undefined;
 }): AccountCreateTransaction {
-  const maxAssociations = input.maxAutomaticTokenAssociations ?? 1;
-  if (!Number.isSafeInteger(maxAssociations) || maxAssociations < 1 || maxAssociations > 5000) {
+  const maxAssociations = input.maxAutomaticTokenAssociations ?? 0;
+  if (maxAssociations !== 0) {
     throw new EscrowPolicyViolationError(
-      `maxAutomaticTokenAssociations must be between 1 and 5000 (got ${String(maxAssociations)})`,
+      `Escrow accounts must set maxAutomaticTokenAssociations=0 (got ${String(maxAssociations)})`,
     );
   }
   const thresholdKey = new KeyList(
@@ -144,12 +158,29 @@ export function buildCreateEscrowTransaction(input: {
 
   const tx = new AccountCreateTransaction()
     .setKeyWithoutAlias(thresholdKey)
-    .setMaxAutomaticTokenAssociations(maxAssociations);
+    .setMaxAutomaticTokenAssociations(0);
 
   if (input.initialBalanceTinybars !== undefined && input.initialBalanceTinybars > 0n) {
     tx.setInitialBalance(Hbar.fromTinybars(input.initialBalanceTinybars.toString()));
   }
   return tx;
+}
+
+/**
+ * Build an explicit `TokenAssociateTransaction` associating only testnet USDC (`0.0.429274`).
+ * Requires signatures from the associated 2-of-3 escrow key (`shop` + `arbiter`) and fee payer (`market`).
+ */
+export function buildTokenAssociateTransaction(input: {
+  escrowAccountId: string;
+  tokenIds?: readonly string[] | undefined;
+}): TokenAssociateTransaction {
+  const tokenIds = input.tokenIds?.length ? [...input.tokenIds] : [TESTNET_USDC_TOKEN_ID];
+  if (!input.escrowAccountId.trim()) {
+    throw new EscrowPolicyViolationError(
+      'escrowAccountId is required for TokenAssociateTransaction',
+    );
+  }
+  return new TokenAssociateTransaction().setAccountId(input.escrowAccountId).setTokenIds(tokenIds);
 }
 
 /**
@@ -369,6 +400,14 @@ export function createSdkEscrowTransport(
         feeChargedTinybars: BigInt(record.transactionFee.toTinybars().toString()),
       };
     },
+    async submitTokenAssociate(tx: TokenAssociateTransaction) {
+      const response = await tx.execute(client);
+      const record = await response.getRecord(client);
+      return {
+        transactionId: response.transactionId.toString(),
+        feeChargedTinybars: BigInt(record.transactionFee.toTinybars().toString()),
+      };
+    },
     async submitTransfer(tx: TransferTransaction) {
       const response = await tx.execute(client);
       await response.getReceipt(client);
@@ -376,6 +415,9 @@ export function createSdkEscrowTransport(
     },
     fetchAccountTransactions(accountId: string) {
       return mirrorNode.fetchAccountTransactions(accountId, { order: 'desc' });
+    },
+    fetchTransactionById(transactionId: string) {
+      return mirrorNode.fetchTransactionById(transactionId);
     },
   };
 }
@@ -408,26 +450,36 @@ export class HederaEscrowCoordinator {
   }
 
   /**
-   * Create a 2-of-3 escrow account paid by `MARKET_AGENT_ACCOUNT_ID`, register it on the signer
-   * allow-list, insert `Created` DB row + `escrow_created` outbox event, and log creation cost to `costs`.
+   * Create a 2-of-3 escrow account with `maxAutomaticTokenAssociations = 0` paid by
+   * `MARKET_AGENT_ACCOUNT_ID`, explicitly associate USDC `0.0.429274` (`TokenAssociateTransaction`
+   * signed by `market` + `shop` + `arbiter`), insert `Created` DB row, and log combined creation costs.
    */
   async createOrderEscrowAccount(input: {
     orderId: string;
     asset: EscrowAsset;
     amountBaseUnits: bigint;
     idempotencyKey: string;
+    inrPerUsd?: string | number | undefined;
     orderAmountPaise?: number | undefined;
     initialBalanceTinybars?: bigint | undefined;
     maxAutomaticTokenAssociations?: number | undefined;
-  }): Promise<{ escrow: EscrowRecord; createTxId: string; feeChargedTinybars: bigint }> {
+  }): Promise<{
+    escrow: EscrowRecord;
+    createTxId: string;
+    associateTxId: string;
+    feeChargedTinybars: bigint;
+  }> {
     const marketAccountId = this.requireAccountId('market');
-    const rawTx = buildCreateEscrowTransaction({
+    const orderContext = await this.escrowService.getOrderContext(input.orderId);
+    const inrPerUsd = input.inrPerUsd ?? orderContext?.inrPerUsd ?? undefined;
+
+    const rawCreateTx = buildCreateEscrowTransaction({
       signer: this.signer,
       initialBalanceTinybars: input.initialBalanceTinybars,
       maxAutomaticTokenAssociations: input.maxAutomaticTokenAssociations,
     });
-    const frozenTx = await this.transport.freezeTransaction(rawTx, marketAccountId);
-    const signedTx = await this.signer.authorizeAndSignTransaction(
+    const frozenCreateTx = await this.transport.freezeTransaction(rawCreateTx, marketAccountId);
+    const signedCreateTx = await this.signer.authorizeAndSignTransaction(
       {
         requestingService: 'escrow-coordinator',
         reason: `create_escrow_account:${input.orderId}`,
@@ -437,19 +489,46 @@ export class HederaEscrowCoordinator {
         asset: input.asset,
         tokenId: input.asset === 'USDC' ? this.signer.getUsdcTokenId() : undefined,
         amountBaseUnits: input.amountBaseUnits,
+        inrPerUsd,
         orderAmountPaise: input.orderAmountPaise,
         orderId: input.orderId,
         isEscrowOperation: true,
       },
-      frozenTx,
+      frozenCreateTx,
     );
 
-    const submitted = await this.transport.submitAccountCreate(signedTx);
-    this.signer.allowDestination(submitted.accountId);
+    const createdAccount = await this.transport.submitAccountCreate(signedCreateTx);
+    this.signer.allowDestination(createdAccount.accountId);
+
+    const usdcTokenId = this.signer.getUsdcTokenId();
+    const rawAssocTx = buildTokenAssociateTransaction({
+      escrowAccountId: createdAccount.accountId,
+      tokenIds: [usdcTokenId],
+    });
+    const frozenAssocTx = await this.transport.freezeTransaction(rawAssocTx, marketAccountId);
+    let signedAssocTx = frozenAssocTx;
+    for (const role of ['market', 'shop', 'arbiter'] as const) {
+      signedAssocTx = await this.signer.authorizeAndSignTransaction(
+        {
+          requestingService: 'escrow-coordinator',
+          reason: `associate_usdc:${input.orderId}`,
+          role,
+          txType: 'token_associate',
+          destination: createdAccount.accountId,
+          asset: 'USDC',
+          tokenId: usdcTokenId,
+          orderId: input.orderId,
+          isEscrowOperation: true,
+        },
+        signedAssocTx,
+      );
+    }
+    const associated = await this.transport.submitTokenAssociate(signedAssocTx);
+    const totalFeeTinybars = createdAccount.feeChargedTinybars + associated.feeChargedTinybars;
 
     const created = await this.escrowService.createEscrow({
       orderId: input.orderId,
-      hederaAccount: submitted.accountId,
+      hederaAccount: createdAccount.accountId,
       asset: input.asset,
       amountBaseUnits: input.amountBaseUnits,
       idempotencyKey: input.idempotencyKey,
@@ -459,14 +538,15 @@ export class HederaEscrowCoordinator {
       escrowId: created.escrow.id,
       idempotencyKey: `${input.idempotencyKey}:cost`,
       payerAccount: marketAccountId,
-      costTinybars: submitted.feeChargedTinybars,
-      txRef: submitted.transactionId,
+      costTinybars: totalFeeTinybars,
+      txRef: `${createdAccount.transactionId},${associated.transactionId}`,
     });
 
     return {
       escrow: created.escrow,
-      createTxId: submitted.transactionId,
-      feeChargedTinybars: submitted.feeChargedTinybars,
+      createTxId: createdAccount.transactionId,
+      associateTxId: associated.transactionId,
+      feeChargedTinybars: totalFeeTinybars,
     };
   }
 
@@ -529,14 +609,31 @@ export class HederaEscrowCoordinator {
     }
 
     const observedAsset = evaluation.observedAsset as EscrowAsset;
+    if (evaluation.senderAccount === 'unknown') {
+      throw new EscrowPolicyViolationError(
+        `Cannot refund Mirror tx ${evaluation.txId}: sender account unknown`,
+      );
+    }
+    this.signer.authorizeScopedRefund({
+      orderId: escrow.orderId,
+      escrowAccountId: escrow.hederaAccount,
+      senderAccountId: evaluation.senderAccount,
+      asset: observedAsset,
+      tokenId: evaluation.observedTokenId,
+      amountBaseUnits: evaluation.observedAmountBaseUnits,
+      mirrorTxId: evaluation.txId,
+    });
+
     const { transactionId: refundTxId } = await this.signAndSubmitTransfer({
       escrow,
       roles: ['buyer', 'arbiter'],
       destination: evaluation.senderAccount,
+      mirrorTxId: evaluation.txId,
       asset: observedAsset,
       tokenId: evaluation.observedTokenId,
       totalAmountBaseUnits: evaluation.observedAmountBaseUnits,
       feeBps: 0,
+      inrPerUsd: found.inrPerUsd ?? undefined,
       isDisputeResolution: false,
       reason: `refund_mismatched_funding:${evaluation.status}`,
       payouts: [
@@ -604,12 +701,14 @@ export class HederaEscrowCoordinator {
 
     const { transactionId } = await this.signAndSubmitTransfer({
       escrow,
+      pendingOp: 'release',
       roles: ['shop', 'arbiter'],
       destination: shopAccountId,
       asset: escrow.asset,
       tokenId: escrow.asset === 'USDC' ? this.signer.getUsdcTokenId() : undefined,
       totalAmountBaseUnits: totalAmount,
       feeBps: input.feeBps,
+      inrPerUsd: found.inrPerUsd ?? undefined,
       orderAmountPaise: input.orderAmountPaise,
       isDisputeResolution: false,
       reason: `escrow_release:${escrow.orderId}`,
@@ -689,12 +788,14 @@ export class HederaEscrowCoordinator {
     const totalAmount = BigInt(escrow.amount);
     const { transactionId } = await this.signAndSubmitTransfer({
       escrow,
+      pendingOp: 'refund',
       roles: ['buyer', 'arbiter'],
       destination: buyerAccountId,
       asset: escrow.asset,
       tokenId: escrow.asset === 'USDC' ? this.signer.getUsdcTokenId() : undefined,
       totalAmountBaseUnits: totalAmount,
       feeBps: 0,
+      inrPerUsd: found.inrPerUsd ?? undefined,
       orderAmountPaise: input.orderAmountPaise,
       isDisputeResolution: false,
       reason: `escrow_refund:${escrow.orderId}`,
@@ -755,12 +856,14 @@ export class HederaEscrowCoordinator {
       }
       const res = await this.signAndSubmitTransfer({
         escrow,
+        pendingOp: 'resolve_released_to_shop',
         roles: ['shop', 'arbiter'],
         destination: shopAccountId,
         asset: escrow.asset,
         tokenId: escrow.asset === 'USDC' ? this.signer.getUsdcTokenId() : undefined,
         totalAmountBaseUnits: totalAmount,
         feeBps: input.feeBps,
+        inrPerUsd: found.inrPerUsd ?? undefined,
         orderAmountPaise: input.orderAmountPaise,
         isDisputeResolution: true,
         reason: `dispute_resolve_release:${escrow.orderId}`,
@@ -771,12 +874,14 @@ export class HederaEscrowCoordinator {
       const buyerAccountId = this.requireAccountId('buyer');
       const res = await this.signAndSubmitTransfer({
         escrow,
+        pendingOp: 'resolve_refunded_to_buyer',
         roles: ['buyer', 'arbiter'],
         destination: buyerAccountId,
         asset: escrow.asset,
         tokenId: escrow.asset === 'USDC' ? this.signer.getUsdcTokenId() : undefined,
         totalAmountBaseUnits: totalAmount,
         feeBps: 0,
+        inrPerUsd: found.inrPerUsd ?? undefined,
         orderAmountPaise: input.orderAmountPaise,
         isDisputeResolution: true,
         reason: `dispute_resolve_refund:${escrow.orderId}`,
@@ -822,18 +927,37 @@ export class HederaEscrowCoordinator {
   }
 
   private async signAndSubmitTransfer(params: {
-    escrow: Pick<EscrowRecord, 'id' | 'orderId' | 'hederaAccount' | 'state'>;
+    escrow: Pick<
+      EscrowRecord,
+      'id' | 'orderId' | 'hederaAccount' | 'state' | 'pendingTxId' | 'pendingTxOp'
+    >;
+    pendingOp?: PendingEscrowTxOp | undefined;
     roles: readonly ['shop' | 'buyer', 'arbiter'];
     destination: string;
+    mirrorTxId?: string | undefined;
     asset: EscrowAsset;
     tokenId: string | undefined;
     totalAmountBaseUnits: bigint;
     feeBps: number;
+    inrPerUsd?: string | number | undefined;
     orderAmountPaise?: number | undefined;
     isDisputeResolution: boolean;
     reason: string;
     payouts: readonly EscrowTransferPayout[];
   }): Promise<{ transactionId: string }> {
+    if (
+      params.pendingOp &&
+      params.escrow.pendingTxId &&
+      params.escrow.pendingTxOp === params.pendingOp
+    ) {
+      const existing = await this.transport.fetchTransactionById(
+        toMirrorTransactionId(params.escrow.pendingTxId),
+      );
+      if (existing.some((tx) => tx.result === 'SUCCESS')) {
+        return { transactionId: params.escrow.pendingTxId };
+      }
+    }
+
     const payerAccountId = this.requireAccountId('market');
     const rawTx = buildEscrowTransferTransaction({
       escrowAccountId: params.escrow.hederaAccount,
@@ -853,9 +977,12 @@ export class HederaEscrowCoordinator {
           role,
           txType,
           destination: params.destination,
+          escrowAccountId: params.escrow.hederaAccount,
+          mirrorTxId: params.mirrorTxId,
           asset: params.asset,
           tokenId: params.tokenId,
           amountBaseUnits: params.totalAmountBaseUnits,
+          inrPerUsd: params.inrPerUsd,
           orderAmountPaise: params.orderAmountPaise,
           orderId: params.escrow.orderId,
           escrowState: params.escrow.state,
@@ -865,6 +992,19 @@ export class HederaEscrowCoordinator {
         },
         signedTx,
       );
+    }
+
+    const plannedTxId = signedTx.transactionId?.toString();
+    if (!plannedTxId) {
+      throw new EscrowPolicyViolationError('Frozen TransferTransaction is missing transactionId');
+    }
+
+    if (params.pendingOp) {
+      await this.escrowService.savePendingTransferTx({
+        escrowId: params.escrow.id,
+        op: params.pendingOp,
+        txId: plannedTxId,
+      });
     }
 
     return this.transport.submitTransfer(signedTx);

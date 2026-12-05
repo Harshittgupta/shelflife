@@ -44,6 +44,16 @@ export interface MirrorAccountBalance {
 
 export type FetchLike = typeof fetch;
 
+/** Convert SDK TransactionId (`0.0.100@1700.1`) to Mirror Node hyphenated format (`0.0.100-1700-1`). */
+export function toMirrorTransactionId(transactionId: string): string {
+  const trimmed = transactionId.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx === -1) return trimmed;
+  const payer = trimmed.slice(0, atIdx);
+  const rest = trimmed.slice(atIdx + 1).replace('.', '-');
+  return `${payer}-${rest}`;
+}
+
 function decodeBase64Utf8(b64: string): string {
   return Buffer.from(b64, 'base64').toString('utf8');
 }
@@ -155,11 +165,21 @@ export class MirrorNodeClient {
     return all;
   }
 
-  /** Fetch a transaction by Mirror Node hyphenated ID (`shard.realm.num-seconds-nanos`). */
+  /**
+   * Fetch a transaction by ID (accepts SDK `@` or Mirror hyphenated format).
+   * Returns `[]` when Mirror Node responds 404 (not found / never reached consensus).
+   */
   async fetchTransactionById(transactionId: string): Promise<MirrorTransaction[]> {
-    const data = await this.getJson<{ transactions?: MirrorTransaction[] }>(
-      `/api/v1/transactions/${encodeURIComponent(transactionId)}`,
-    );
+    const normalizedId = toMirrorTransactionId(transactionId);
+    const url = `${this.baseUrl}/api/v1/transactions/${encodeURIComponent(normalizedId)}`;
+    const res = await this.fetchImpl(url, { headers: { Accept: 'application/json' } });
+    if (res.status === 404) {
+      return [];
+    }
+    if (!res.ok) {
+      throw new Error(`Mirror Node HTTP ${String(res.status)} for ${url}`);
+    }
+    const data = (await res.json()) as { transactions?: MirrorTransaction[] };
     return data.transactions ?? [];
   }
 

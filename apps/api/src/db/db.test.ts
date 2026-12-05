@@ -181,9 +181,13 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     // Re-running migrateUp is a no-op
     expect(await migrateUp(pools.writePool)).toEqual([]);
 
-    // Down reverts both 0002 and 0001 and removes all 16 tables
-    const reverted = await migrateDown(pools.writePool, 2);
-    expect(reverted).toEqual(['0002_escrow_resolution_outcome', '0001_initial']);
+    // Down reverts 0003, 0002, and 0001 and removes all 16 tables
+    const reverted = await migrateDown(pools.writePool, 3);
+    expect(reverted).toEqual([
+      '0003_escrow_pending_tx',
+      '0002_escrow_resolution_outcome',
+      '0001_initial',
+    ]);
 
     const downTables = await pools.readPool.query<{ tablename: string }>(
       "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
@@ -197,6 +201,7 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     expect(await migrateUp(pools.writePool)).toEqual([
       '0001_initial',
       '0002_escrow_resolution_outcome',
+      '0003_escrow_pending_tx',
     ]);
   });
 

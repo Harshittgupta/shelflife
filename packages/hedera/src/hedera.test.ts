@@ -14,11 +14,13 @@ import {
   assertNoPiiPayload,
   buildSaleHcsRecord,
   checkAgentBalances,
+  computePerOrderMaxUsdcUnits,
   findOutboxSequenceInMessages,
   isCountedLedgerRecord,
   provisionHcsTopicsInEnvFile,
   provisionTreasuryAccountInEnvFile,
   summarizeRevenueAndCosts,
+  toMirrorTransactionId,
   type OutboxRow,
   type SignerAuditEntry,
 } from './index.js';
@@ -247,9 +249,125 @@ describe('HederaSigner guardrails (§4.4 layer 2, §4.7)', () => {
         asset: 'USDC',
         tokenId: '0.0.429274',
         amountBaseUnits: 500_000n,
+        inrPerUsd: '85.000000',
         orderId: 'ord-disputed-1',
       }),
     ).toThrow(/Disputed/);
+  });
+
+  it('enforces PER_ORDER_MAX_PAISE in USDC base units converted with order INR_PER_USD and scopes refunds strictly', () => {
+    // 85,000 paise / (85 INR/USD * 100 paise/INR) * 1e6 = 10,000,000 USDC base units (10.000000 USDC)
+    expect(computePerOrderMaxUsdcUnits(85_000, '85.000000')).toBe(10_000_000n);
+    // At INR_PER_USD = 100.000000, 85,000 paise = 8,500,000 USDC base units
+    expect(computePerOrderMaxUsdcUnits(85_000, '100.000000')).toBe(8_500_000n);
+
+    const { signer } = buildTestSigner({ perOrderMaxPaise: 85_000 });
+
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'at cap boundary',
+        role: 'market',
+        txType: 'escrow_create',
+        destination: '0.0.1003',
+        asset: 'USDC',
+        tokenId: '0.0.429274',
+        amountBaseUnits: 8_500_000n,
+        inrPerUsd: '100.000000',
+        isEscrowOperation: true,
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: '1 base unit over converted cap',
+        role: 'market',
+        txType: 'escrow_create',
+        destination: '0.0.1003',
+        asset: 'USDC',
+        tokenId: '0.0.429274',
+        amountBaseUnits: 8_500_001n,
+        inrPerUsd: '100.000000',
+        isEscrowOperation: true,
+      }),
+    ).toThrow(/PER_ORDER_MAX_PAISE/);
+
+    // Scoped refund permits ONLY the exact (escrow -> sender, amount, asset) once for buyer+arbiter
+    signer.authorizeScopedRefund({
+      orderId: 'ord-r1',
+      escrowAccountId: '0.0.9500',
+      senderAccountId: '0.0.888888',
+      asset: 'HBAR',
+      amountBaseUnits: 750_000n,
+      mirrorTxId: '0.0.888888@1700000001.1',
+    });
+
+    // Wrong amount is rejected
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-coordinator',
+        reason: 'wrong refund amount',
+        role: 'buyer',
+        txType: 'crypto_transfer',
+        destination: '0.0.888888',
+        escrowAccountId: '0.0.9500',
+        asset: 'HBAR',
+        amountBaseUnits: 750_001n,
+        orderId: 'ord-r1',
+        feeBps: 0,
+      }),
+    ).toThrow(/not on signer allow-list/);
+
+    // Buyer + arbiter consume the exact scoped refund once
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-coordinator',
+        reason: 'exact refund buyer',
+        role: 'buyer',
+        txType: 'crypto_transfer',
+        destination: '0.0.888888',
+        escrowAccountId: '0.0.9500',
+        asset: 'HBAR',
+        amountBaseUnits: 750_000n,
+        orderId: 'ord-r1',
+        feeBps: 0,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-coordinator',
+        reason: 'exact refund arbiter',
+        role: 'arbiter',
+        txType: 'crypto_transfer',
+        destination: '0.0.888888',
+        escrowAccountId: '0.0.9500',
+        asset: 'HBAR',
+        amountBaseUnits: 750_000n,
+        orderId: 'ord-r1',
+        feeBps: 0,
+      }),
+    ).not.toThrow();
+
+    // Unlisted destination remains blocked for replay or any general transfer
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-coordinator',
+        reason: 'replay or general transfer',
+        role: 'buyer',
+        txType: 'crypto_transfer',
+        destination: '0.0.888888',
+        escrowAccountId: '0.0.9500',
+        asset: 'HBAR',
+        amountBaseUnits: 750_000n,
+        orderId: 'ord-r1',
+        feeBps: 0,
+      }),
+    ).toThrow(/not on signer allow-list/);
+
+    expect(toMirrorTransactionId('0.0.1003@1700000001.000000123')).toBe(
+      '0.0.1003-1700000001-000000123',
+    );
   });
 });
 

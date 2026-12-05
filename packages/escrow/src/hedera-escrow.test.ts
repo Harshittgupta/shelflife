@@ -2,13 +2,16 @@ import {
   AccountCreateTransaction,
   KeyList,
   PrivateKey,
+  TokenAssociateTransaction,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
 import {
   HederaSigner,
   SignerPolicyError,
   TESTNET_USDC_TOKEN_ID,
+  computePerOrderMaxUsdcUnits,
   summarizeRevenueAndCosts,
+  toMirrorTransactionId,
   type MirrorTransaction,
 } from '@shelflife/hedera';
 import { describe, expect, it } from 'vitest';
@@ -16,6 +19,7 @@ import {
   EscrowPolicyViolationError,
   HederaEscrowCoordinator,
   InvalidEscrowTransitionError,
+  buildCreateEscrowTransaction,
   computeEscrowFeeSplit,
   freezeTransactionLocally,
   type EscrowRecord,
@@ -23,6 +27,7 @@ import {
   type EscrowState,
   type EscrowStore,
   type HederaEscrowTransport,
+  type PendingEscrowTxOp,
 } from './index.js';
 
 interface RecordedOutboxItem {
@@ -33,14 +38,27 @@ interface RecordedOutboxItem {
 
 /** In-memory fixture store implementing `EscrowStore` for pure fixture unit tests (no live DB). */
 class FixtureEscrowStore implements EscrowStore {
-  readonly escrows = new Map<string, { record: EscrowRecord; deadlineMs: number }>();
+  readonly escrows = new Map<
+    string,
+    { record: EscrowRecord; deadlineMs: number; inrPerUsd: string | null }
+  >();
   readonly outbox: RecordedOutboxItem[] = [];
   private seq = 0;
+  private crashOnNextReleaseCommit = false;
+  private readonly deadlines = new Map<string, number>();
+  private readonly rates = new Map<string, string | null>();
 
   seedDeadline(orderId: string, deadlineMs: number): void {
     this.deadlines.set(orderId, deadlineMs);
   }
-  private readonly deadlines = new Map<string, number>();
+
+  seedInrPerUsd(orderId: string, inrPerUsd: string | null): void {
+    this.rates.set(orderId, inrPerUsd);
+  }
+
+  simulateCrashOnNextReleaseCommit(): void {
+    this.crashOnNextReleaseCommit = true;
+  }
 
   createEscrow(input: {
     orderId: string;
@@ -59,11 +77,16 @@ class FixtureEscrowStore implements EscrowStore {
       amount: input.amountBaseUnits.toString(),
       state: 'Created',
       resolutionOutcome: null,
+      pendingTxId: null,
+      pendingTxOp: null,
       createdAt: now,
       updatedAt: now,
     };
     const deadlineMs = this.deadlines.get(input.orderId) ?? Date.now() + 3_600_000;
-    this.escrows.set(record.id, { record, deadlineMs });
+    const inrPerUsd = this.rates.has(input.orderId)
+      ? (this.rates.get(input.orderId) ?? null)
+      : '85.000000';
+    this.escrows.set(record.id, { record, deadlineMs, inrPerUsd });
     this.outbox.push({
       event: 'escrow_created',
       hcsTopic: 'orders',
@@ -94,10 +117,13 @@ class FixtureEscrowStore implements EscrowStore {
     if (!entry) throw new Error(`Escrow ${escrowId} not found`);
     const prev = entry.record.state;
     const now = new Date().toISOString();
+    const clearPending = toState === 'Released' || toState === 'Refunded' || toState === 'Resolved';
     entry.record = {
       ...entry.record,
       state: toState,
       resolutionOutcome: resolutionOutcome ?? entry.record.resolutionOutcome,
+      pendingTxId: clearPending ? null : entry.record.pendingTxId,
+      pendingTxOp: clearPending ? null : entry.record.pendingTxOp,
       updatedAt: now,
     };
     this.outbox.push({
@@ -143,12 +169,33 @@ class FixtureEscrowStore implements EscrowStore {
     feeBaseUnits?: bigint;
     releaseTxHash?: string;
   }) {
+    if (this.crashOnNextReleaseCommit) {
+      this.crashOnNextReleaseCommit = false;
+      return Promise.reject(new Error('Simulated DB crash before release commit'));
+    }
     return Promise.resolve(
       this.updateState(input.escrowId, 'Released', 'escrow_released', {
         ...(input.feeBaseUnits !== undefined ? { feeAmount: input.feeBaseUnits.toString() } : {}),
         ...(input.releaseTxHash ? { txRef: input.releaseTxHash } : {}),
       }),
     );
+  }
+
+  savePendingTransferTx(input: { escrowId: string; op: PendingEscrowTxOp; txId: string }) {
+    const entry = this.escrows.get(input.escrowId);
+    if (!entry) return Promise.reject(new Error(`Escrow ${input.escrowId} not found`));
+    entry.record = {
+      ...entry.record,
+      pendingTxId: input.txId,
+      pendingTxOp: input.op,
+    };
+    return Promise.resolve({ ...entry.record });
+  }
+
+  getOrderContext(orderId: string) {
+    const deadlineMs = this.deadlines.get(orderId) ?? Date.now() + 3_600_000;
+    const inrPerUsd = this.rates.has(orderId) ? (this.rates.get(orderId) ?? null) : '85.000000';
+    return Promise.resolve({ inrPerUsd, deadlineMs });
   }
 
   expireEscrow(input: { escrowId: string; idempotencyKey: string; nowMs?: number }) {
@@ -279,7 +326,11 @@ class FixtureEscrowStore implements EscrowStore {
   getEscrowWithDeadline(escrowId: string) {
     const entry = this.escrows.get(escrowId);
     if (!entry) return Promise.resolve(null);
-    return Promise.resolve({ escrow: { ...entry.record }, deadlineMs: entry.deadlineMs });
+    return Promise.resolve({
+      escrow: { ...entry.record },
+      deadlineMs: entry.deadlineMs,
+      inrPerUsd: entry.inrPerUsd,
+    });
   }
 }
 
@@ -317,7 +368,10 @@ function createFixtureHarness(overrides?: {
   });
 
   const submittedCreates: AccountCreateTransaction[] = [];
+  const submittedAssociates: TokenAssociateTransaction[] = [];
   const submittedTransfers: TransferTransaction[] = [];
+  const accountTokens = new Map<string, { maxAuto: number; associatedTokens: Set<string> }>();
+  const consensusTransactions = new Map<string, MirrorTransaction>();
   let mirrorTransactions: MirrorTransaction[] = [];
   let nextEscrowSeq = 9001;
   let txSeq = 0;
@@ -330,23 +384,65 @@ function createFixtureHarness(overrides?: {
       submittedCreates.push(tx);
       txSeq += 1;
       nextEscrowSeq += 1;
+      const accountId = `0.0.${String(nextEscrowSeq)}`;
+      accountTokens.set(accountId, {
+        maxAuto: Number(tx.maxAutomaticTokenAssociations?.toString() ?? '0'),
+        associatedTokens: new Set(),
+      });
       return Promise.resolve({
-        accountId: `0.0.${String(nextEscrowSeq)}`,
-        transactionId: `0.0.1003@1700000000.${String(txSeq)}`,
+        accountId,
+        transactionId: tx.transactionId?.toString() ?? `0.0.1003@1700000000.${String(txSeq)}`,
         feeChargedTinybars: 5_000_000n,
+      });
+    },
+    submitTokenAssociate(tx) {
+      submittedAssociates.push(tx);
+      txSeq += 1;
+      const targetAccount = tx.accountId?.toString() ?? '';
+      const entry = accountTokens.get(targetAccount);
+      if (entry) {
+        for (const tid of tx.tokenIds ?? []) {
+          entry.associatedTokens.add(tid.toString());
+        }
+      }
+      return Promise.resolve({
+        transactionId: tx.transactionId?.toString() ?? `0.0.1003@1700000000.${String(txSeq)}`,
+        feeChargedTinybars: 1_000_000n,
       });
     },
     submitTransfer(tx) {
       submittedTransfers.push(tx);
       txSeq += 1;
+      const txId = tx.transactionId?.toString() ?? `0.0.1003@1700000001.${String(txSeq)}`;
+      consensusTransactions.set(toMirrorTransactionId(txId), {
+        transaction_id: txId,
+        consensus_timestamp: `1700000001.${String(txSeq)}`,
+        result: 'SUCCESS',
+        name: 'CRYPTOTRANSFER',
+      });
       return Promise.resolve({
-        transactionId: `0.0.1003@1700000001.${String(txSeq)}`,
+        transactionId: txId,
       });
     },
     fetchAccountTransactions() {
       return Promise.resolve(mirrorTransactions);
     },
+    fetchTransactionById(txId) {
+      const hit = consensusTransactions.get(toMirrorTransactionId(txId));
+      return Promise.resolve(hit ? [hit] : []);
+    },
   };
+
+  function attemptLedgerTokenDeposit(escrowAccountId: string, tokenId: string): void {
+    const state = accountTokens.get(escrowAccountId);
+    if (!state) throw new Error(`Account ${escrowAccountId} not found`);
+    if (state.associatedTokens.has(tokenId)) return;
+    if (state.maxAuto > 0 && state.associatedTokens.size < state.maxAuto) {
+      state.associatedTokens.add(tokenId);
+      return;
+    }
+    throw new Error(`TOKEN_NOT_ASSOCIATED_TO_ACCOUNT: ${tokenId}`);
+  }
 
   const store = new FixtureEscrowStore();
   const coordinator = new HederaEscrowCoordinator({
@@ -362,7 +458,9 @@ function createFixtureHarness(overrides?: {
     store,
     coordinator,
     submittedCreates,
+    submittedAssociates,
     submittedTransfers,
+    attemptLedgerTokenDeposit,
     setMirrorTransactions(txs: MirrorTransaction[]) {
       mirrorTransactions = txs;
     },
@@ -377,7 +475,9 @@ function requireFirst<T>(items: readonly T[]): T {
   return first;
 }
 
-function extractSignersHex(tx: TransferTransaction | AccountCreateTransaction): string[] {
+function extractSignersHex(
+  tx: TransferTransaction | AccountCreateTransaction | TokenAssociateTransaction,
+): string[] {
   const keys: string[] = [];
   for (const pairMap of tx.getSignatures().getFlatSignatureList()) {
     for (const pk of pairMap.keys()) {
@@ -439,13 +539,38 @@ describe('Hedera native escrow & fee arithmetic (§4.6, §4.7)', () => {
     expect(created.escrow.state).toBe('Created');
     expect(h.submittedCreates).toHaveLength(1);
     const createTx = requireFirst(h.submittedCreates);
-    expect(Number(createTx.maxAutomaticTokenAssociations?.toString())).toBe(1);
+    expect(Number(createTx.maxAutomaticTokenAssociations?.toString())).toBe(0);
     expect(createTx.key).toBeInstanceOf(KeyList);
     expect((createTx.key as KeyList).threshold).toBe(2);
     expect(extractSignersHex(createTx)).toEqual([h.keys.marketKey.publicKey.toStringRaw()]);
 
+    // Explicit TokenAssociateTransaction for USDC 0.0.429274 signed by market (payer) + shop + arbiter (2-of-3)
+    expect(h.submittedAssociates).toHaveLength(1);
+    const assocTx = requireFirst(h.submittedAssociates);
+    expect(assocTx.accountId?.toString()).toBe(created.escrow.hederaAccount);
+    expect(assocTx.tokenIds?.map((t) => t.toString())).toEqual([TESTNET_USDC_TOKEN_ID]);
+    expect(extractSignersHex(assocTx).sort()).toEqual(
+      [
+        h.keys.marketKey.publicKey.toStringRaw(),
+        h.keys.shopKey.publicKey.toStringRaw(),
+        h.keys.arbiterKey.publicKey.toStringRaw(),
+      ].sort(),
+    );
+
+    // USDC can be deposited, while any different token fails TOKEN_NOT_ASSOCIATED_TO_ACCOUNT
+    expect(() => {
+      h.attemptLedgerTokenDeposit(created.escrow.hederaAccount, TESTNET_USDC_TOKEN_ID);
+    }).not.toThrow();
+    expect(() => {
+      h.attemptLedgerTokenDeposit(created.escrow.hederaAccount, '0.0.999999');
+    }).toThrow(/TOKEN_NOT_ASSOCIATED_TO_ACCOUNT/);
+
+    expect(() =>
+      buildCreateEscrowTransaction({ signer: h.signer, maxAutomaticTokenAssociations: 1 }),
+    ).toThrow(/maxAutomaticTokenAssociations=0/);
+
     const costSummary = summarizeRevenueAndCosts(h.store.outbox.map((o) => o.payload));
-    expect(costSummary.costsByAsset['HBAR']).toBe(5_000_000n);
+    expect(costSummary.costsByAsset['HBAR']).toBe(6_000_000n);
 
     // Confirm funding via Mirror Node exact USDC transfer
     h.setMirrorTransactions([
@@ -901,5 +1026,156 @@ describe('Hedera native escrow & fee arithmetic (§4.6, §4.7)', () => {
         idempotencyKey: 'k-nc-rel',
       }),
     ).rejects.toThrow(InvalidEscrowTransitionError);
+  });
+
+  it('refunds unlisted third-party HBAR deposit using scoped one-time permit without adding to general allow-list', async () => {
+    const h = createFixtureHarness();
+    const created = await h.coordinator.createOrderEscrowAccount({
+      orderId: 'ord-third-party-hbar',
+      asset: 'USDC',
+      amountBaseUnits: 500_000n,
+      idempotencyKey: 'k-create-3p',
+    });
+
+    const unlistedSender = '0.0.888888';
+    h.setMirrorTransactions([
+      {
+        transaction_id: '0.0.888888@1700000500.1',
+        consensus_timestamp: '1700000500.1',
+        result: 'SUCCESS',
+        name: 'CRYPTOTRANSFER',
+        transfers: [
+          { account: unlistedSender, amount: -850_000 },
+          { account: created.escrow.hederaAccount, amount: 750_000 },
+          { account: '0.0.98', amount: 100_000 },
+        ],
+      },
+    ]);
+
+    const res = await h.coordinator.verifyEscrowFunding({
+      escrowId: created.escrow.id,
+      idempotencyKey: 'k-verify-3p',
+    });
+
+    expect(res.outcome).toBe('rejected_refunded');
+    expect(res.escrow.state).toBe('Created');
+    expect(h.submittedTransfers).toHaveLength(1);
+    const refundTx = requireFirst(h.submittedTransfers);
+    const hbarTransfers: Array<{ accountId: string; tinybars: bigint }> = [];
+    for (const [acct, amt] of refundTx.hbarTransfers) {
+      hbarTransfers.push({
+        accountId: acct.toString(),
+        tinybars: BigInt(amt.toTinybars().toString()),
+      });
+    }
+    expect(hbarTransfers.sort((a, b) => a.accountId.localeCompare(b.accountId))).toEqual(
+      [
+        { accountId: unlistedSender, tinybars: 750_000n },
+        { accountId: created.escrow.hederaAccount, tinybars: -750_000n },
+      ].sort((a, b) => a.accountId.localeCompare(b.accountId)),
+    );
+    expect(extractSignersHex(refundTx).sort()).toEqual(
+      [h.keys.buyerKey.publicKey.toStringRaw(), h.keys.arbiterKey.publicKey.toStringRaw()].sort(),
+    );
+
+    // Unlisted sender was NOT added to the general allow-list afterward
+    expect(() =>
+      h.signer.authorize({
+        requestingService: 'escrow-coordinator',
+        reason: 'unauthorized follow-up transfer',
+        role: 'market',
+        txType: 'crypto_transfer',
+        destination: unlistedSender,
+        asset: 'HBAR',
+        amountBaseUnits: 1000n,
+      }),
+    ).toThrow(/not on signer allow-list/);
+  });
+
+  it('prevents double transfer submission on crash after submit but before DB commit via pending_tx_id + Mirror check', async () => {
+    const h = createFixtureHarness();
+    const created = await h.coordinator.createOrderEscrowAccount({
+      orderId: 'ord-crash-retry',
+      asset: 'USDC',
+      amountBaseUnits: 500_000n,
+      idempotencyKey: 'k-create-crash',
+    });
+    h.setMirrorTransactions([
+      {
+        transaction_id: '0.0.1002@1700000600.1',
+        consensus_timestamp: '1700000600.1',
+        result: 'SUCCESS',
+        name: 'CRYPTOTRANSFER',
+        token_transfers: [
+          { token_id: TESTNET_USDC_TOKEN_ID, account: h.accounts.buyer, amount: -500_000 },
+          {
+            token_id: TESTNET_USDC_TOKEN_ID,
+            account: created.escrow.hederaAccount,
+            amount: 500_000,
+          },
+        ],
+      },
+    ]);
+    await h.coordinator.verifyEscrowFunding({
+      escrowId: created.escrow.id,
+      idempotencyKey: 'k-fund-crash',
+    });
+    await h.store.confirmForTest(created.escrow.id);
+
+    // Simulate process crash after Hedera submit succeeds, right before DB commits Released
+    h.store.simulateCrashOnNextReleaseCommit();
+    await expect(
+      h.coordinator.executeEscrowRelease({
+        escrowId: created.escrow.id,
+        feeBps: 200,
+        idempotencyKey: 'k-rel-crash-1',
+      }),
+    ).rejects.toThrow(/Simulated DB crash/);
+
+    const midFlight = await h.store.getEscrowWithDeadline(created.escrow.id);
+    expect(midFlight?.escrow.state).toBe('Confirmed');
+    expect(midFlight?.escrow.pendingTxId).toBeTruthy();
+    expect(midFlight?.escrow.pendingTxOp).toBe('release');
+    expect(h.submittedTransfers).toHaveLength(1);
+
+    // Retry finds saved pendingTxId on Mirror Node with result=SUCCESS -> commits Released WITHOUT resubmitting
+    const retried = await h.coordinator.executeEscrowRelease({
+      escrowId: created.escrow.id,
+      feeBps: 200,
+      idempotencyKey: 'k-rel-crash-retry',
+    });
+    expect(retried.escrow.state).toBe('Released');
+    expect(retried.escrow.pendingTxId).toBeNull();
+    expect(retried.txId).toBe(midFlight?.escrow.pendingTxId);
+    expect(h.submittedTransfers).toHaveLength(1);
+  });
+
+  it('enforces PER_ORDER_MAX_PAISE in USDC base units converted with the order INR_PER_USD at cap boundary', async () => {
+    const h = createFixtureHarness({
+      perOrderMaxPaise: 85_000, // Rs 850.00
+      perTxMaxUsdcUnits: 100_000_000n,
+    });
+
+    // Order with recorded INR_PER_USD = 100.000000 -> cap = 8,500,000 USDC units (8.500000 USDC)
+    expect(computePerOrderMaxUsdcUnits(85_000, '100.000000')).toBe(8_500_000n);
+    h.store.seedInrPerUsd('ord-cap-ok', '100.000000');
+    const atCap = await h.coordinator.createOrderEscrowAccount({
+      orderId: 'ord-cap-ok',
+      asset: 'USDC',
+      amountBaseUnits: 8_500_000n,
+      idempotencyKey: 'k-cap-ok',
+    });
+    expect(atCap.escrow.amount).toBe('8500000');
+
+    // 1 USDC base unit over converted cap (8,500,001n) is rejected by signer
+    h.store.seedInrPerUsd('ord-cap-over', '100.000000');
+    await expect(
+      h.coordinator.createOrderEscrowAccount({
+        orderId: 'ord-cap-over',
+        asset: 'USDC',
+        amountBaseUnits: 8_500_001n,
+        idempotencyKey: 'k-cap-over',
+      }),
+    ).rejects.toThrow(/PER_ORDER_MAX_PAISE/);
   });
 });

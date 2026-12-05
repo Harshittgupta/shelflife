@@ -7,6 +7,7 @@ export type SignerRole = 'shop' | 'buyer' | 'forecast' | 'market' | 'arbiter' | 
 export type AllowedTxType =
   | 'crypto_transfer'
   | 'token_transfer'
+  | 'token_associate'
   | 'escrow_create'
   | 'escrow_delete'
   | 'hcs_submit'
@@ -15,6 +16,7 @@ export type AllowedTxType =
 export const ALLOWED_TX_TYPES: ReadonlySet<AllowedTxType> = new Set([
   'crypto_transfer',
   'token_transfer',
+  'token_associate',
   'escrow_create',
   'escrow_delete',
   'hcs_submit',
@@ -29,17 +31,74 @@ export const ALLOWED_ASSETS: ReadonlySet<'HBAR' | 'USDC' | 'HCS'> = new Set([
   'HCS',
 ]);
 
+export interface ScopedRefundPermit {
+  orderId: string;
+  escrowAccountId: string;
+  senderAccountId: string;
+  asset: 'HBAR' | 'USDC';
+  tokenId?: string | undefined;
+  amountBaseUnits: bigint;
+  mirrorTxId: string;
+}
+
+interface InternalRefundPermit extends ScopedRefundPermit {
+  remainingRoles: Set<'buyer' | 'arbiter'>;
+}
+
+/** Parse positive `INR_PER_USD` (up to 6 decimal places) into exact integer micros (`rate * 10^6`). */
+export function parseInrPerUsdMicros(inrPerUsd: string | number): bigint {
+  const raw = (typeof inrPerUsd === 'number' ? inrPerUsd.toString() : inrPerUsd).trim();
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(raw);
+  if (!match) {
+    throw new SignerPolicyError(`Invalid INR_PER_USD value "${raw}"`);
+  }
+  const whole = match[1] ?? '0';
+  const fracRaw = match[2] ?? '';
+  if (fracRaw.length > 6) {
+    throw new SignerPolicyError(`INR_PER_USD "${raw}" exceeds 6 decimal places`);
+  }
+  const fracPadded = fracRaw.padEnd(6, '0');
+  const micros = BigInt(whole) * 1_000_000n + BigInt(fracPadded);
+  if (micros <= 0n) {
+    throw new SignerPolicyError(`INR_PER_USD must be positive (got "${raw}")`);
+  }
+  return micros;
+}
+
+/**
+ * Convert `PER_ORDER_MAX_PAISE` into integer USDC base units (`10^-6` USD) using the order's `INR_PER_USD`.
+ * `maxUsdcUnits = floor((perOrderMaxPaise * 10^10) / (inrPerUsd * 10^6))`.
+ */
+export function computePerOrderMaxUsdcUnits(
+  perOrderMaxPaise: number,
+  inrPerUsd: string | number,
+): bigint {
+  if (!Number.isSafeInteger(perOrderMaxPaise) || perOrderMaxPaise <= 0) {
+    throw new SignerPolicyError(
+      `PER_ORDER_MAX_PAISE must be a positive safe integer (got ${String(perOrderMaxPaise)})`,
+    );
+  }
+  const rateMicros = parseInrPerUsdMicros(inrPerUsd);
+  return (BigInt(perOrderMaxPaise) * 10_000_000_000n) / rateMicros;
+}
+
 export interface SignRequest {
   requestingService: string;
   reason: string;
   role: SignerRole;
   txType: string;
   destination: string;
+  /** Escrow account source for scoped mismatched-deposit refunds. */
+  escrowAccountId?: string | undefined;
+  /** Mirror Node transaction ID backing a scoped refund permit. */
+  mirrorTxId?: string | undefined;
   asset?: 'HBAR' | 'USDC' | 'HCS' | undefined;
   /** Optional HTS token ID; must be on the signer's asset whitelist when provided. */
   tokenId?: string | undefined;
   /** Amount in tinybars (for HBAR) or base units (for USDC). */
   amountBaseUnits?: bigint | number | undefined;
+  /** Recorded order INR_PER_USD rate used to convert PER_ORDER_MAX_PAISE into USDC base units. */
+  inrPerUsd?: string | number | undefined;
   /** Optional order total in paise checked against PER_ORDER_MAX_PAISE. */
   orderAmountPaise?: number | undefined;
   /** Optional order identifier used to enforce Disputed arbiter freeze. */
@@ -104,6 +163,7 @@ export class HederaSigner {
   private readonly usdcTokenId: string;
   private readonly allowedTokenIds = new Set<string>();
   private readonly disputedOrders = new Set<string>();
+  private readonly scopedRefundPermits = new Map<string, InternalRefundPermit>();
   private readonly perTxMaxTinybars: bigint;
   private readonly perTxMaxUsdcUnits: bigint;
   private readonly perOrderMaxPaise?: number | undefined;
@@ -180,6 +240,85 @@ export class HederaSigner {
     return this.disputedOrders.has(orderId.trim());
   }
 
+  private static refundPermitKey(params: {
+    orderId: string;
+    escrowAccountId: string;
+    senderAccountId: string;
+    asset: string;
+    tokenId?: string | undefined;
+    amountBaseUnits: bigint;
+  }): string {
+    return [
+      params.orderId.trim(),
+      params.escrowAccountId.trim(),
+      params.senderAccountId.trim(),
+      params.asset,
+      params.tokenId?.trim() ?? '',
+      params.amountBaseUnits.toString(),
+    ].join('|');
+  }
+
+  /**
+   * Grant a single-use, strictly scoped refund permit for a Mirror-verified mismatched deposit
+   * `(escrowAccountId -> senderAccountId, amountBaseUnits, asset)` on one order.
+   * Never adds `senderAccountId` to `allowedDestinations`.
+   */
+  authorizeScopedRefund(permit: ScopedRefundPermit): void {
+    if (
+      !permit.orderId.trim() ||
+      !permit.escrowAccountId.trim() ||
+      !permit.senderAccountId.trim()
+    ) {
+      throw new SignerPolicyError('Scoped refund requires non-empty orderId, escrow, and sender');
+    }
+    if (!permit.mirrorTxId.trim()) {
+      throw new SignerPolicyError('Scoped refund requires Mirror Node transaction ID');
+    }
+    if (permit.amountBaseUnits <= 0n) {
+      throw new SignerPolicyError('Scoped refund amount must be positive');
+    }
+    const key = HederaSigner.refundPermitKey(permit);
+    this.scopedRefundPermits.set(key, {
+      ...permit,
+      remainingRoles: new Set(['buyer', 'arbiter']),
+    });
+  }
+
+  private matchScopedRefundPermit(
+    req: SignRequest,
+  ): { key: string; role: 'buyer' | 'arbiter' } | null {
+    if (
+      !req.orderId ||
+      !req.escrowAccountId ||
+      req.amountBaseUnits === undefined ||
+      (req.asset !== 'HBAR' && req.asset !== 'USDC') ||
+      (req.role !== 'buyer' && req.role !== 'arbiter') ||
+      (req.feeBps ?? 0) !== 0
+    ) {
+      return null;
+    }
+    const expectedTxType = req.asset === 'USDC' ? 'token_transfer' : 'crypto_transfer';
+    if (req.txType !== expectedTxType) {
+      return null;
+    }
+    const key = HederaSigner.refundPermitKey({
+      orderId: req.orderId,
+      escrowAccountId: req.escrowAccountId,
+      senderAccountId: req.destination,
+      asset: req.asset,
+      tokenId: req.tokenId,
+      amountBaseUnits: BigInt(req.amountBaseUnits),
+    });
+    const permit = this.scopedRefundPermits.get(key);
+    if (!permit || !permit.remainingRoles.has(req.role)) {
+      return null;
+    }
+    if (req.mirrorTxId !== undefined && req.mirrorTxId !== permit.mirrorTxId) {
+      return null;
+    }
+    return { key, role: req.role };
+  }
+
   /** Update ESCROW_PAUSED flag (off-chain signer guard, §4.6). */
   setEscrowPaused(paused: boolean): void {
     this.escrowPaused = paused;
@@ -243,8 +382,12 @@ export class HederaSigner {
       reject(`Transaction type "${req.txType}" is not on signer allow-list`);
     }
 
+    let matchedRefund: { key: string; role: 'buyer' | 'arbiter' } | null = null;
     if (!this.allowedDestinations.has(req.destination)) {
-      reject(`Destination "${req.destination}" is not on signer allow-list`);
+      matchedRefund = this.matchScopedRefundPermit(req);
+      if (!matchedRefund) {
+        reject(`Destination "${req.destination}" is not on signer allow-list`);
+      }
     }
 
     if (req.asset !== undefined && !ALLOWED_ASSETS.has(req.asset)) {
@@ -270,6 +413,7 @@ export class HederaSigner {
       (req.role === 'arbiter' ||
         req.isEscrowOperation === true ||
         req.txType === 'escrow_create' ||
+        req.txType === 'token_associate' ||
         req.txType === 'escrow_delete')
     ) {
       reject('Escrow signing refused because ESCROW_PAUSED=true');
@@ -315,6 +459,24 @@ export class HederaSigner {
             `USDC amount ${amount.toString()} exceeds per-order USDC maximum (${this.perOrderMaxUsdcUnits.toString()})`,
           );
         }
+        if (this.perOrderMaxPaise !== undefined && !matchedRefund) {
+          const requiresOrderUsdcCap =
+            req.isEscrowOperation === true &&
+            (req.txType === 'escrow_create' || req.txType === 'token_transfer');
+          if (requiresOrderUsdcCap && req.inrPerUsd === undefined) {
+            reject(
+              'Order INR_PER_USD rate is required to check PER_ORDER_MAX_PAISE in USDC base units',
+            );
+          }
+          if (req.inrPerUsd !== undefined) {
+            const capUsdcUnits = computePerOrderMaxUsdcUnits(this.perOrderMaxPaise, req.inrPerUsd);
+            if (amount > capUsdcUnits) {
+              reject(
+                `USDC amount ${amount.toString()} exceeds PER_ORDER_MAX_PAISE cap (${capUsdcUnits.toString()} USDC base units at INR_PER_USD=${String(req.inrPerUsd)})`,
+              );
+            }
+          }
+        }
       }
       if (req.asset === 'HBAR' || req.asset === undefined) {
         if (amount > this.perTxMaxTinybars) {
@@ -333,6 +495,16 @@ export class HederaSigner {
     const key = this.keys.get(req.role);
     if (!key) {
       reject(`No key configured for signer role "${req.role}"`);
+    }
+
+    if (matchedRefund) {
+      const permit = this.scopedRefundPermits.get(matchedRefund.key);
+      if (permit) {
+        permit.remainingRoles.delete(matchedRefund.role);
+        if (permit.remainingRoles.size === 0) {
+          this.scopedRefundPermits.delete(matchedRefund.key);
+        }
+      }
     }
 
     this.recordAudit(req, 'approved');
