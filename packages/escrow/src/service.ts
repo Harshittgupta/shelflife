@@ -21,6 +21,7 @@ export interface EscrowRecord {
   resolutionOutcome: EscrowResolutionOutcome | null;
   pendingTxId: string | null;
   pendingTxOp: PendingEscrowTxOp | null;
+  pendingTxBytes: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -54,6 +55,7 @@ interface EscrowDbRow {
   resolution_outcome: EscrowResolutionOutcome | null;
   pending_tx_id: string | null;
   pending_tx_op: PendingEscrowTxOp | null;
+  pending_tx_bytes: string | null;
   created_at: Date;
   updated_at: Date;
   order_deadline: Date;
@@ -73,6 +75,7 @@ function toEscrowRecord(
     resolutionOutcome: row.resolution_outcome,
     pendingTxId: row.pending_tx_id,
     pendingTxOp: row.pending_tx_op,
+    pendingTxBytes: row.pending_tx_bytes,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -130,7 +133,8 @@ export class EscrowService {
         `INSERT INTO escrow_accounts (order_id, hedera_account, asset, amount, state)
          VALUES ($1, $2, $3, $4, 'Created')
          RETURNING id, order_id, hedera_account, asset, amount::text AS amount, state,
-                   resolution_outcome, pending_tx_id, pending_tx_op, created_at, updated_at`,
+                   resolution_outcome, pending_tx_id, pending_tx_op, pending_tx_bytes,
+                   created_at, updated_at`,
         [input.orderId, input.hederaAccount, input.asset, input.amountBaseUnits.toString()],
       );
       const row = inserted.rows[0];
@@ -362,7 +366,8 @@ export class EscrowService {
     return this.runIdempotentTx(key, endpoint, async (client) => {
       const existingRes = await client.query<Omit<EscrowDbRow, 'order_deadline'>>(
         `SELECT id, order_id, hedera_account, asset, amount::text AS amount, state,
-                resolution_outcome, pending_tx_id, pending_tx_op, created_at, updated_at
+                resolution_outcome, pending_tx_id, pending_tx_op, pending_tx_bytes,
+                created_at, updated_at
            FROM escrow_accounts
           WHERE id = $1
             FOR UPDATE`,
@@ -412,7 +417,8 @@ export class EscrowService {
     return this.runIdempotentTx(key, endpoint, async (client) => {
       const existingRes = await client.query<Omit<EscrowDbRow, 'order_deadline'>>(
         `SELECT id, order_id, hedera_account, asset, amount::text AS amount, state,
-                resolution_outcome, pending_tx_id, pending_tx_op, created_at, updated_at
+                resolution_outcome, pending_tx_id, pending_tx_op, pending_tx_bytes,
+                created_at, updated_at
            FROM escrow_accounts
           WHERE id = $1`,
         [input.escrowId],
@@ -455,26 +461,32 @@ export class EscrowService {
   }
 
   /**
-   * Persist pre-generated Hedera TransactionId BEFORE network submission so crash-retry checks Mirror Node
-   * and never double-submits a transfer that already reached consensus.
+   * Persist pre-generated Hedera TransactionId + serialized signed bytes BEFORE network submission
+   * so crash-retry polls Mirror Node and reuses the exact same frozen transaction if needed.
    */
   async savePendingTransferTx(input: {
     escrowId: string;
     op: PendingEscrowTxOp;
     txId: string;
+    txBytesBase64: string;
   }): Promise<EscrowRecord> {
     const trimmedTxId = input.txId.trim();
     if (!trimmedTxId) {
       throw new EscrowPolicyViolationError('pending txId cannot be empty');
     }
+    if (!input.txBytesBase64.trim()) {
+      throw new EscrowPolicyViolationError('pending txBytesBase64 cannot be empty');
+    }
     const res = await this.pool.query<Omit<EscrowDbRow, 'order_deadline'>>(
       `UPDATE escrow_accounts
           SET pending_tx_id = $2,
-              pending_tx_op = $3
+              pending_tx_op = $3,
+              pending_tx_bytes = $4
         WHERE id = $1
         RETURNING id, order_id, hedera_account, asset, amount::text AS amount, state,
-                  resolution_outcome, pending_tx_id, pending_tx_op, created_at, updated_at`,
-      [input.escrowId, trimmedTxId, input.op],
+                  resolution_outcome, pending_tx_id, pending_tx_op, pending_tx_bytes,
+                  created_at, updated_at`,
+      [input.escrowId, trimmedTxId, input.op, input.txBytesBase64],
     );
     const row = res.rows[0];
     if (!row) {
@@ -486,7 +498,8 @@ export class EscrowService {
   async getEscrow(escrowId: string): Promise<EscrowRecord | null> {
     const res = await this.pool.query<Omit<EscrowDbRow, 'order_deadline'>>(
       `SELECT id, order_id, hedera_account, asset, amount::text AS amount, state,
-              resolution_outcome, pending_tx_id, pending_tx_op, created_at, updated_at
+              resolution_outcome, pending_tx_id, pending_tx_op, pending_tx_bytes,
+              created_at, updated_at
          FROM escrow_accounts
         WHERE id = $1`,
       [escrowId],
@@ -500,7 +513,7 @@ export class EscrowService {
   ): Promise<{ escrow: EscrowRecord; deadlineMs: number; inrPerUsd: string | null } | null> {
     const res = await this.pool.query<EscrowDbRow>(
       `SELECT e.id, e.order_id, e.hedera_account, e.asset, e.amount::text AS amount,
-              e.state, e.resolution_outcome, e.pending_tx_id, e.pending_tx_op,
+              e.state, e.resolution_outcome, e.pending_tx_id, e.pending_tx_op, e.pending_tx_bytes,
               e.created_at, e.updated_at, o.deadline AS order_deadline,
               o.inr_per_usd::text AS order_inr_per_usd
          FROM escrow_accounts e
@@ -533,7 +546,7 @@ export class EscrowService {
     return this.runIdempotentTx(key, endpoint, async (client) => {
       const existingRes = await client.query<EscrowDbRow>(
         `SELECT e.id, e.order_id, e.hedera_account, e.asset, e.amount::text AS amount,
-                e.state, e.resolution_outcome, e.pending_tx_id, e.pending_tx_op,
+                e.state, e.resolution_outcome, e.pending_tx_id, e.pending_tx_op, e.pending_tx_bytes,
                 e.created_at, e.updated_at, o.deadline AS order_deadline
            FROM escrow_accounts e
            JOIN orders o ON o.id = e.order_id
@@ -565,10 +578,12 @@ export class EscrowService {
             SET state = $2,
                 resolution_outcome = COALESCE($3, resolution_outcome),
                 pending_tx_id = CASE WHEN $4 THEN NULL ELSE pending_tx_id END,
-                pending_tx_op = CASE WHEN $4 THEN NULL ELSE pending_tx_op END
+                pending_tx_op = CASE WHEN $4 THEN NULL ELSE pending_tx_op END,
+                pending_tx_bytes = CASE WHEN $4 THEN NULL ELSE pending_tx_bytes END
           WHERE id = $1
           RETURNING id, order_id, hedera_account, asset, amount::text AS amount, state,
-                    resolution_outcome, pending_tx_id, pending_tx_op, created_at, updated_at`,
+                    resolution_outcome, pending_tx_id, pending_tx_op, pending_tx_bytes,
+                    created_at, updated_at`,
         [params.escrowId, params.toState, params.resolutionOutcome ?? null, clearPending],
       );
       const updatedRow = updatedEscrowRes.rows[0];

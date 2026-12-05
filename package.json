@@ -19,7 +19,8 @@
     "hedera:setup-accounts": "tsx packages/hedera/src/setup-accounts.ts",
     "hedera:setup-treasury": "tsx packages/hedera/src/setup-treasury.ts",
     "hedera:setup-topics": "tsx packages/hedera/src/setup-topics.ts",
-    "hedera:verify-hcs": "tsx packages/hedera/src/publish-verify.ts"
+    "hedera:verify-hcs": "tsx packages/hedera/src/publish-verify.ts",
+    "hedera:escrow-verify": "tsx packages/escrow/src/live-escrow-verify.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

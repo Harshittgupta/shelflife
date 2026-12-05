@@ -356,6 +356,40 @@ describe('policy engine — table-driven rules', () => {
       expectedAllowed: false,
       expectedCode: 'ORDER_EXCEEDS_MAX',
     },
+    {
+      name: 'rejects Rail B claim 1 paisa below RAIL_B_MIN_ORDER_PAISE (₹1,000 = 100000 paise)',
+      input: baseClaim({
+        qty: 1,
+        pricePaise: 99_999,
+        floorPaise: 80_000,
+        buyerDailyCapPaise: 200_000,
+        rail: 'hedera_escrow',
+      }),
+      expectedAllowed: false,
+      expectedCode: 'ORDER_BELOW_RAIL_B_MIN',
+    },
+    {
+      name: 'accepts Rail B claim at exact RAIL_B_MIN_ORDER_PAISE boundary (100000 paise)',
+      input: baseClaim({
+        qty: 1,
+        pricePaise: 100_000,
+        floorPaise: 80_000,
+        buyerDailyCapPaise: 200_000,
+        rail: 'hedera_escrow',
+      }),
+      expectedAllowed: true,
+    },
+    {
+      name: 'accepts smaller orders below RAIL_B_MIN_ORDER_PAISE on UPI rail',
+      input: baseClaim({
+        qty: 1,
+        pricePaise: 99_999,
+        floorPaise: 80_000,
+        buyerDailyCapPaise: 200_000,
+        rail: 'upi_direct',
+      }),
+      expectedAllowed: true,
+    },
   ];
 
   it.each(claimCases)('$name', ({ input, config, expectedAllowed, expectedCode }) => {

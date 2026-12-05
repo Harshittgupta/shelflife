@@ -3,11 +3,13 @@ import {
   AccountId,
   Hbar,
   KeyList,
+  Status,
   TokenAssociateTransaction,
+  Transaction,
   TransactionId,
+  TransactionReceiptQuery,
   TransferTransaction,
   type Client,
-  type Transaction,
 } from '@hiero-ledger/sdk';
 import {
   HederaSigner,
@@ -81,6 +83,7 @@ export interface HederaEscrowTransport {
   }>;
   fetchAccountTransactions(accountId: string): Promise<MirrorTransaction[]>;
   fetchTransactionById(transactionId: string): Promise<MirrorTransaction[]>;
+  fetchTransactionReceipt(transactionId: string): Promise<{ status: string }>;
 }
 
 /** Structural subset of `EscrowService` required by `HederaEscrowCoordinator`. */
@@ -101,6 +104,65 @@ export type EscrowStore = Pick<
 >;
 
 const DEFAULT_OFFLINE_NODE_ACCOUNT_ID = AccountId.fromString('0.0.3');
+export const DEFAULT_MIRROR_POLL_ATTEMPTS = 5;
+export const DEFAULT_MIRROR_POLL_INTERVAL_MS = 1500;
+
+/**
+ * Return true when a Hedera SDK precheck/receipt error indicates `DUPLICATE_TRANSACTION`
+ * (meaning this exact TransactionId was already submitted or reached consensus).
+ */
+export function isDuplicateTransactionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && err.includes('DUPLICATE_TRANSACTION');
+  }
+  const maybeStatus = (err as { status?: unknown }).status;
+  if (maybeStatus === Status.DuplicateTransaction) return true;
+  if (maybeStatus && typeof maybeStatus === 'object') {
+    const code = (maybeStatus as { _code?: unknown })._code;
+    if (code === Status.DuplicateTransaction._code) return true;
+  }
+  if (typeof maybeStatus === 'string' && maybeStatus.includes('DUPLICATE_TRANSACTION')) {
+    return true;
+  }
+  const message = (err as { message?: unknown }).message;
+  return typeof message === 'string' && message.includes('DUPLICATE_TRANSACTION');
+}
+
+/**
+ * Poll Mirror Node across a bounded window before concluding a pending TransactionId is absent,
+ * tolerating Mirror Node indexing lag after network submit or process crash.
+ */
+export async function pollMirrorTransactionUntilSettled(input: {
+  fetchTransactionById: (txId: string) => Promise<MirrorTransaction[]>;
+  transactionId: string;
+  maxAttempts?: number | undefined;
+  pollIntervalMs?: number | undefined;
+  sleep?: ((ms: number) => Promise<void>) | undefined;
+}): Promise<'settled' | 'failed' | 'absent'> {
+  const maxAttempts = Math.max(1, input.maxAttempts ?? DEFAULT_MIRROR_POLL_ATTEMPTS);
+  const pollIntervalMs = Math.max(0, input.pollIntervalMs ?? DEFAULT_MIRROR_POLL_INTERVAL_MS);
+  const sleep =
+    input.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }));
+  const mirrorId = toMirrorTransactionId(input.transactionId);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const records = await input.fetchTransactionById(mirrorId);
+    if (records.some((tx) => tx.result === 'SUCCESS')) {
+      return 'settled';
+    }
+    if (records.length > 0) {
+      return 'failed';
+    }
+    if (attempt < maxAttempts && pollIntervalMs > 0) {
+      await sleep(pollIntervalMs);
+    }
+  }
+  return 'absent';
+}
 
 /** Freeze a Hedera transaction locally without network access (useful with deterministic node `0.0.3`). */
 export function freezeTransactionLocally<T extends Transaction>(
@@ -419,6 +481,12 @@ export function createSdkEscrowTransport(
     fetchTransactionById(transactionId: string) {
       return mirrorNode.fetchTransactionById(transactionId);
     },
+    async fetchTransactionReceipt(transactionId: string) {
+      const receipt = await new TransactionReceiptQuery()
+        .setTransactionId(transactionId)
+        .execute(client);
+      return { status: receipt.status.toString() };
+    },
   };
 }
 
@@ -430,15 +498,24 @@ export class HederaEscrowCoordinator {
   private readonly escrowService: EscrowStore;
   private readonly signer: HederaSigner;
   private readonly transport: HederaEscrowTransport;
+  private readonly mirrorPollAttempts: number;
+  private readonly mirrorPollIntervalMs: number;
+  private readonly sleep?: ((ms: number) => Promise<void>) | undefined;
 
   constructor(deps: {
     escrowService: EscrowStore;
     signer: HederaSigner;
     transport: HederaEscrowTransport;
+    mirrorPollAttempts?: number | undefined;
+    mirrorPollIntervalMs?: number | undefined;
+    sleep?: ((ms: number) => Promise<void>) | undefined;
   }) {
     this.escrowService = deps.escrowService;
     this.signer = deps.signer;
     this.transport = deps.transport;
+    this.mirrorPollAttempts = deps.mirrorPollAttempts ?? DEFAULT_MIRROR_POLL_ATTEMPTS;
+    this.mirrorPollIntervalMs = deps.mirrorPollIntervalMs ?? DEFAULT_MIRROR_POLL_INTERVAL_MS;
+    this.sleep = deps.sleep;
   }
 
   private requireAccountId(role: 'shop' | 'buyer' | 'market' | 'arbiter'): string {
@@ -926,10 +1003,48 @@ export class HederaEscrowCoordinator {
     throw new EscrowPolicyViolationError('Arbiter signature refused while order is Disputed');
   }
 
+  private async submitTransferWithDuplicateRecovery(
+    tx: TransferTransaction,
+    txId: string,
+  ): Promise<{ transactionId: string }> {
+    try {
+      return await this.transport.submitTransfer(tx);
+    } catch (err) {
+      if (!isDuplicateTransactionError(err)) {
+        throw err;
+      }
+      // DUPLICATE_TRANSACTION means this TransactionId already reached consensus/node memory;
+      // fetch its receipt (or fall back to Mirror Node polling) instead of failing or building a new tx.
+      const receipt = await this.transport.fetchTransactionReceipt(txId);
+      if (receipt.status === 'SUCCESS') {
+        return { transactionId: txId };
+      }
+      const mirrorStatus = await pollMirrorTransactionUntilSettled({
+        fetchTransactionById: (id) => this.transport.fetchTransactionById(id),
+        transactionId: txId,
+        maxAttempts: this.mirrorPollAttempts,
+        pollIntervalMs: this.mirrorPollIntervalMs,
+        sleep: this.sleep,
+      });
+      if (mirrorStatus === 'settled') {
+        return { transactionId: txId };
+      }
+      throw new EscrowPolicyViolationError(
+        `Duplicate transaction ${txId} did not settle cleanly (receipt=${receipt.status})`,
+      );
+    }
+  }
+
   private async signAndSubmitTransfer(params: {
     escrow: Pick<
       EscrowRecord,
-      'id' | 'orderId' | 'hederaAccount' | 'state' | 'pendingTxId' | 'pendingTxOp'
+      | 'id'
+      | 'orderId'
+      | 'hederaAccount'
+      | 'state'
+      | 'pendingTxId'
+      | 'pendingTxOp'
+      | 'pendingTxBytes'
     >;
     pendingOp?: PendingEscrowTxOp | undefined;
     roles: readonly ['shop' | 'buyer', 'arbiter'];
@@ -950,11 +1065,29 @@ export class HederaEscrowCoordinator {
       params.escrow.pendingTxId &&
       params.escrow.pendingTxOp === params.pendingOp
     ) {
-      const existing = await this.transport.fetchTransactionById(
-        toMirrorTransactionId(params.escrow.pendingTxId),
-      );
-      if (existing.some((tx) => tx.result === 'SUCCESS')) {
+      const mirrorStatus = await pollMirrorTransactionUntilSettled({
+        fetchTransactionById: (id) => this.transport.fetchTransactionById(id),
+        transactionId: params.escrow.pendingTxId,
+        maxAttempts: this.mirrorPollAttempts,
+        pollIntervalMs: this.mirrorPollIntervalMs,
+        sleep: this.sleep,
+      });
+      if (mirrorStatus === 'settled') {
         return { transactionId: params.escrow.pendingTxId };
+      }
+      if (mirrorStatus === 'absent' && params.escrow.pendingTxBytes) {
+        if (this.signer.isEscrowPaused()) {
+          throw new SignerPolicyError('Escrow signing refused because ESCROW_PAUSED=true');
+        }
+        const deserialized = Transaction.fromBytes(
+          Buffer.from(params.escrow.pendingTxBytes, 'base64'),
+        );
+        if (!(deserialized instanceof TransferTransaction)) {
+          throw new EscrowPolicyViolationError(
+            `Deserialized pending tx ${params.escrow.pendingTxId} is not a TransferTransaction`,
+          );
+        }
+        return this.submitTransferWithDuplicateRecovery(deserialized, params.escrow.pendingTxId);
       }
     }
 
@@ -1000,13 +1133,15 @@ export class HederaEscrowCoordinator {
     }
 
     if (params.pendingOp) {
+      const txBytesBase64 = Buffer.from(await signedTx.toBytesAsync()).toString('base64');
       await this.escrowService.savePendingTransferTx({
         escrowId: params.escrow.id,
         op: params.pendingOp,
         txId: plannedTxId,
+        txBytesBase64,
       });
     }
 
-    return this.transport.submitTransfer(signedTx);
+    return this.submitTransferWithDuplicateRecovery(signedTx, plannedTxId);
   }
 }

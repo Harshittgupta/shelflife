@@ -181,9 +181,10 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     // Re-running migrateUp is a no-op
     expect(await migrateUp(pools.writePool)).toEqual([]);
 
-    // Down reverts 0003, 0002, and 0001 and removes all 16 tables
-    const reverted = await migrateDown(pools.writePool, 3);
+    // Down reverts 0004..0001 and removes all 16 tables
+    const reverted = await migrateDown(pools.writePool, 4);
     expect(reverted).toEqual([
+      '0004_escrow_pending_tx_bytes',
       '0003_escrow_pending_tx',
       '0002_escrow_resolution_outcome',
       '0001_initial',
@@ -202,6 +203,7 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
       '0001_initial',
       '0002_escrow_resolution_outcome',
       '0003_escrow_pending_tx',
+      '0004_escrow_pending_tx_bytes',
     ]);
   });
 

@@ -2,6 +2,7 @@ import {
   AccountCreateTransaction,
   KeyList,
   PrivateKey,
+  Status,
   TokenAssociateTransaction,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
@@ -79,6 +80,7 @@ class FixtureEscrowStore implements EscrowStore {
       resolutionOutcome: null,
       pendingTxId: null,
       pendingTxOp: null,
+      pendingTxBytes: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -124,6 +126,7 @@ class FixtureEscrowStore implements EscrowStore {
       resolutionOutcome: resolutionOutcome ?? entry.record.resolutionOutcome,
       pendingTxId: clearPending ? null : entry.record.pendingTxId,
       pendingTxOp: clearPending ? null : entry.record.pendingTxOp,
+      pendingTxBytes: clearPending ? null : entry.record.pendingTxBytes,
       updatedAt: now,
     };
     this.outbox.push({
@@ -181,13 +184,19 @@ class FixtureEscrowStore implements EscrowStore {
     );
   }
 
-  savePendingTransferTx(input: { escrowId: string; op: PendingEscrowTxOp; txId: string }) {
+  savePendingTransferTx(input: {
+    escrowId: string;
+    op: PendingEscrowTxOp;
+    txId: string;
+    txBytesBase64: string;
+  }) {
     const entry = this.escrows.get(input.escrowId);
     if (!entry) return Promise.reject(new Error(`Escrow ${input.escrowId} not found`));
     entry.record = {
       ...entry.record,
       pendingTxId: input.txId,
       pendingTxOp: input.op,
+      pendingTxBytes: input.txBytesBase64,
     };
     return Promise.resolve({ ...entry.record });
   }
@@ -372,7 +381,12 @@ function createFixtureHarness(overrides?: {
   const submittedTransfers: TransferTransaction[] = [];
   const accountTokens = new Map<string, { maxAuto: number; associatedTokens: Set<string> }>();
   const consensusTransactions = new Map<string, MirrorTransaction>();
+  const consensusReceipts = new Map<string, { status: string }>();
+  const txLookupCounts = new Map<string, number>();
+  const receiptLookupCounts = new Map<string, number>();
   let mirrorTransactions: MirrorTransaction[] = [];
+  let mirrorLagPollsBeforeHit = 0;
+  let nextSubmitError: Error | null = null;
   let nextEscrowSeq = 9001;
   let txSeq = 0;
 
@@ -412,6 +426,11 @@ function createFixtureHarness(overrides?: {
     },
     submitTransfer(tx) {
       submittedTransfers.push(tx);
+      if (nextSubmitError) {
+        const err = nextSubmitError;
+        nextSubmitError = null;
+        return Promise.reject(err);
+      }
       txSeq += 1;
       const txId = tx.transactionId?.toString() ?? `0.0.1003@1700000001.${String(txSeq)}`;
       consensusTransactions.set(toMirrorTransactionId(txId), {
@@ -420,6 +439,7 @@ function createFixtureHarness(overrides?: {
         result: 'SUCCESS',
         name: 'CRYPTOTRANSFER',
       });
+      consensusReceipts.set(toMirrorTransactionId(txId), { status: 'SUCCESS' });
       return Promise.resolve({
         transactionId: txId,
       });
@@ -428,8 +448,24 @@ function createFixtureHarness(overrides?: {
       return Promise.resolve(mirrorTransactions);
     },
     fetchTransactionById(txId) {
-      const hit = consensusTransactions.get(toMirrorTransactionId(txId));
+      const normalized = toMirrorTransactionId(txId);
+      const count = (txLookupCounts.get(normalized) ?? 0) + 1;
+      txLookupCounts.set(normalized, count);
+      if (mirrorLagPollsBeforeHit > 0) {
+        mirrorLagPollsBeforeHit -= 1;
+        return Promise.resolve([]);
+      }
+      const hit = consensusTransactions.get(normalized);
       return Promise.resolve(hit ? [hit] : []);
+    },
+    fetchTransactionReceipt(txId) {
+      const normalized = toMirrorTransactionId(txId);
+      receiptLookupCounts.set(normalized, (receiptLookupCounts.get(normalized) ?? 0) + 1);
+      const hit = consensusReceipts.get(normalized);
+      if (!hit) {
+        return Promise.reject(new Error(`RECEIPT_NOT_FOUND: ${txId}`));
+      }
+      return Promise.resolve(hit);
     },
   };
 
@@ -449,6 +485,9 @@ function createFixtureHarness(overrides?: {
     escrowService: store,
     signer,
     transport,
+    mirrorPollAttempts: 4,
+    mirrorPollIntervalMs: 0,
+    sleep: () => Promise.resolve(),
   });
 
   return {
@@ -460,9 +499,19 @@ function createFixtureHarness(overrides?: {
     submittedCreates,
     submittedAssociates,
     submittedTransfers,
+    consensusTransactions,
+    consensusReceipts,
+    txLookupCounts,
+    receiptLookupCounts,
     attemptLedgerTokenDeposit,
     setMirrorTransactions(txs: MirrorTransaction[]) {
       mirrorTransactions = txs;
+    },
+    setMirrorLagPolls(pollsBeforeHit: number) {
+      mirrorLagPollsBeforeHit = pollsBeforeHit;
+    },
+    setNextSubmitError(err: Error | null) {
+      nextSubmitError = err;
     },
   };
 }
@@ -1177,5 +1226,131 @@ describe('Hedera native escrow & fee arithmetic (§4.6, §4.7)', () => {
         idempotencyKey: 'k-cap-over',
       }),
     ).rejects.toThrow(/PER_ORDER_MAX_PAISE/);
+  });
+
+  it('polls Mirror Node through bounded lag before settling without resubmit', async () => {
+    const h = createFixtureHarness();
+    const created = await h.coordinator.createOrderEscrowAccount({
+      orderId: 'ord-lag-poll',
+      asset: 'USDC',
+      amountBaseUnits: 500_000n,
+      idempotencyKey: 'k-create-lag',
+    });
+    h.setMirrorTransactions([
+      {
+        transaction_id: '0.0.1002@1700000700.1',
+        consensus_timestamp: '1700000700.1',
+        result: 'SUCCESS',
+        name: 'CRYPTOTRANSFER',
+        token_transfers: [
+          { token_id: TESTNET_USDC_TOKEN_ID, account: h.accounts.buyer, amount: -500_000 },
+          {
+            token_id: TESTNET_USDC_TOKEN_ID,
+            account: created.escrow.hederaAccount,
+            amount: 500_000,
+          },
+        ],
+      },
+    ]);
+    await h.coordinator.verifyEscrowFunding({
+      escrowId: created.escrow.id,
+      idempotencyKey: 'k-fund-lag',
+    });
+    await h.store.confirmForTest(created.escrow.id);
+
+    h.store.simulateCrashOnNextReleaseCommit();
+    await expect(
+      h.coordinator.executeEscrowRelease({
+        escrowId: created.escrow.id,
+        feeBps: 200,
+        idempotencyKey: 'k-lag-1',
+      }),
+    ).rejects.toThrow(/Simulated DB crash/);
+
+    const savedId =
+      (await h.store.getEscrowWithDeadline(created.escrow.id))?.escrow.pendingTxId ?? '';
+    expect(savedId).toBeTruthy();
+
+    // First 2 Mirror Node polls return empty (lag); 3rd returns SUCCESS
+    h.setMirrorLagPolls(2);
+    const retried = await h.coordinator.executeEscrowRelease({
+      escrowId: created.escrow.id,
+      feeBps: 200,
+      idempotencyKey: 'k-lag-retry',
+    });
+    expect(retried.escrow.state).toBe('Released');
+    expect(h.txLookupCounts.get(toMirrorTransactionId(savedId))).toBe(3);
+    expect(h.submittedTransfers).toHaveLength(1);
+  });
+
+  it('reuses the exact saved frozen tx on retry when absent on Mirror Node and recovers DUPLICATE_TRANSACTION via receipt', async () => {
+    const h = createFixtureHarness();
+    const created = await h.coordinator.createOrderEscrowAccount({
+      orderId: 'ord-dup-recovery',
+      asset: 'USDC',
+      amountBaseUnits: 500_000n,
+      idempotencyKey: 'k-create-dup',
+    });
+    h.setMirrorTransactions([
+      {
+        transaction_id: '0.0.1002@1700000800.1',
+        consensus_timestamp: '1700000800.1',
+        result: 'SUCCESS',
+        name: 'CRYPTOTRANSFER',
+        token_transfers: [
+          { token_id: TESTNET_USDC_TOKEN_ID, account: h.accounts.buyer, amount: -500_000 },
+          {
+            token_id: TESTNET_USDC_TOKEN_ID,
+            account: created.escrow.hederaAccount,
+            amount: 500_000,
+          },
+        ],
+      },
+    ]);
+    await h.coordinator.verifyEscrowFunding({
+      escrowId: created.escrow.id,
+      idempotencyKey: 'k-fund-dup',
+    });
+    await h.store.confirmForTest(created.escrow.id);
+
+    // First attempt crashes during network transport after pendingTxBytes saved (not yet in Mirror Node)
+    h.setNextSubmitError(new Error('ETIMEDOUT before response'));
+    await expect(
+      h.coordinator.executeEscrowRelease({
+        escrowId: created.escrow.id,
+        feeBps: 200,
+        idempotencyKey: 'k-dup-1',
+      }),
+    ).rejects.toThrow(/ETIMEDOUT/);
+
+    const pending = (await h.store.getEscrowWithDeadline(created.escrow.id))?.escrow;
+    const savedTxId = pending?.pendingTxId ?? '';
+    expect(savedTxId).toBeTruthy();
+    expect(pending?.pendingTxBytes).toBeTruthy();
+    expect(h.submittedTransfers).toHaveLength(1);
+
+    // Meanwhile the first tx actually reached node/consensus without appearing on Mirror Node yet:
+    // Retry polls Mirror Node (4 empty polls), then reuses the EXACT saved frozen tx (same txId!),
+    // receives DUPLICATE_TRANSACTION, fetches receipt SUCCESS, and finishes committing Released.
+    h.consensusReceipts.set(toMirrorTransactionId(savedTxId), { status: 'SUCCESS' });
+    h.setNextSubmitError(
+      Object.assign(new Error('precheck failed: DUPLICATE_TRANSACTION'), {
+        status: Status.DuplicateTransaction,
+      }),
+    );
+
+    const recovered = await h.coordinator.executeEscrowRelease({
+      escrowId: created.escrow.id,
+      feeBps: 200,
+      idempotencyKey: 'k-dup-retry',
+    });
+
+    expect(recovered.escrow.state).toBe('Released');
+    expect(recovered.txId).toBe(savedTxId);
+    expect(h.txLookupCounts.get(toMirrorTransactionId(savedTxId))).toBe(4);
+    expect(h.receiptLookupCounts.get(toMirrorTransactionId(savedTxId))).toBe(1);
+    expect(h.submittedTransfers).toHaveLength(2);
+    expect(h.submittedTransfers[0]?.transactionId?.toString()).toBe(savedTxId);
+    expect(h.submittedTransfers[1]?.transactionId?.toString()).toBe(savedTxId);
   });
 });

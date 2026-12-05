@@ -383,8 +383,14 @@ reflect conservative prototype settings (not regulatory advice):
    confirmation is optional and recorded, not required for release. Release
    (shop + arbiter) executes on `Confirmed`. A buyer rejecting the item refuses
    handoff and opens a dispute before code scan.
-5. **Fee parameters:** `FEE_DEFAULT_BPS=200`, `MIN_FEE_BPS=100`, `MAX_FEE_BPS=500`,
-   `FEE_STEP_BPS=50`, `FEE_MIN_INTERVAL_MINUTES=30`.
+5. **Fee & Rail B unit-economics parameters:** `FEE_DEFAULT_BPS=200`, `MIN_FEE_BPS=100`,
+   `MAX_FEE_BPS=500`, `FEE_STEP_BPS=50`, `FEE_MIN_INTERVAL_MINUTES=30`, and
+   `RAIL_B_MIN_ORDER_PAISE=100000` (`₹1,000`). On Hedera, per-order escrow creation
+   (`CryptoCreate` `$0.05` + `TokenAssociate` `$0.05`) costs the market agent `$0.10` USD.
+   Enforcing `RAIL_B_MIN_ORDER_PAISE=100000` on Rail B claims ensures that at
+   `FEE_DEFAULT_BPS=200` (2%) the gross protocol fee (`₹20` = `$0.235` at `INR_PER_USD=85`,
+   or `$0.20` up to `INR_PER_USD=100`) covers at least twice the `$0.10` escrow setup cost;
+   smaller orders route to Rail A (`upi_direct`), which has zero on-chain setup cost.
 6. **Food safety & payment windows (conservative prototype defaults):**
    - Printed expiry dates (`YYYY-MM-DD`) are interpreted conservatively as
      `00:00 Asia/Kolkata` (`IST`, UTC+05:30).
@@ -407,7 +413,7 @@ reflect conservative prototype settings (not regulatory advice):
 10. **Environment config:** All variable names in `.env.example` (empty values
     only) follow these unit-explicit names plus `DATABASE_READ_URL`, `PORT`,
     `VITE_API_URL`, `MARKET_X402_INPUT_URL`, `MARKET_X402_MAX_USDC_UNITS`,
-    `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet photos are
+    `RAIL_B_MIN_ORDER_PAISE`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet photos are
     stored in Postgres.)
 
 ## 5. Core data model

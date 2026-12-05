@@ -1,5 +1,8 @@
 export type DateType = 'use_by' | 'best_before';
 export type ShopStatus = 'pending' | 'active' | 'suspended';
+export type PaymentRail = 'upi_direct' | 'hedera_escrow';
+
+export const DEFAULT_RAIL_B_MIN_ORDER_PAISE = 100_000;
 
 export interface PolicyConfig {
   /** Delist cutoff before expiry for `use_by` batches (ms). */
@@ -16,6 +19,8 @@ export interface PolicyConfig {
   excludedCategories: readonly string[];
   /** Optional per-order maximum total in paise (§4.14 PER_ORDER_MAX_PAISE). */
   perOrderMaxPaise?: number | undefined;
+  /** Minimum order total in paise for Rail B (`hedera_escrow`, default 100000 = ₹1,000, §4.14). */
+  railBMinOrderPaise?: number | undefined;
 }
 
 export const HOUR_MS = 60 * 60 * 1000;
@@ -37,6 +42,7 @@ export const DEFAULT_POLICY_CONFIG: PolicyConfig = {
   bestBeforeMinHandoffWindowMs: 2 * HOUR_MS,
   coldChainCategories: DEFAULT_COLD_CHAIN_CATEGORIES,
   excludedCategories: [],
+  railBMinOrderPaise: DEFAULT_RAIL_B_MIN_ORDER_PAISE,
 };
 
 export interface PolicyViolation {
@@ -52,6 +58,7 @@ export interface PolicyViolation {
     | 'INSIDE_HANDOFF_WINDOW'
     | 'PRICE_BELOW_FLOOR'
     | 'INSUFFICIENT_STOCK'
+    | 'ORDER_BELOW_RAIL_B_MIN'
     | 'ORDER_EXCEEDS_MAX'
     | 'BUYER_DAILY_CAP_EXCEEDED';
   message: string;
@@ -86,6 +93,8 @@ export interface ClaimPolicyInput extends ListingPolicyInput {
   buyerSpentTodayPaise: number;
   /** IST calendar day (`YYYY-MM-DD`) when `buyerSpentTodayPaise` was accumulated; resets on new IST day. */
   buyerSpentDayIst?: string | undefined;
+  /** Payment rail requested for this claim (§4.6, §4.14). */
+  rail?: PaymentRail | undefined;
 }
 
 function normalizeCategory(value: string): string {
@@ -176,6 +185,12 @@ export function validatePolicyConfig(config: PolicyConfig): PolicyViolation[] {
     errors.push({
       code: 'INVALID_CONFIG',
       message: 'perOrderMaxPaise must be a positive safe integer when set',
+    });
+  }
+  if (config.railBMinOrderPaise !== undefined && !isPosSafeInt(config.railBMinOrderPaise)) {
+    errors.push({
+      code: 'INVALID_CONFIG',
+      message: 'railBMinOrderPaise must be a positive safe integer when set',
     });
   }
   return errors;
@@ -375,6 +390,14 @@ export function evaluateClaimPolicy(
     return { allowed: false, reasons };
   }
   const orderTotalPaise = Number(totalBig);
+
+  const railBMinPaise = config.railBMinOrderPaise ?? DEFAULT_RAIL_B_MIN_ORDER_PAISE;
+  if (input.rail === 'hedera_escrow' && orderTotalPaise < railBMinPaise) {
+    reasons.push({
+      code: 'ORDER_BELOW_RAIL_B_MIN',
+      message: `Rail B order total ${String(orderTotalPaise)} paise is below RAIL_B_MIN_ORDER_PAISE (${String(railBMinPaise)} paise); smaller orders must use UPI`,
+    });
+  }
 
   if (config.perOrderMaxPaise !== undefined && orderTotalPaise > config.perOrderMaxPaise) {
     reasons.push({
