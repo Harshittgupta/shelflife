@@ -15,11 +15,14 @@ Items:
 - Hedera threshold key accounts; atomicity of a TransferTransaction with several
   accounts; maxAutomaticTokenAssociations on account creation; AccountDeleteTransaction.
 - Testnet USDC token ID on Hedera from the issuer's own published information.
-- x402 on Hedera: facilitator, supported assets, SDK.
+- x402 on Hedera: facilitator, supported assets, SDK; plus an external x402
+  service the market agent can pay for an input.
 - HCS message size limit, topic submit keys, Mirror Node REST endpoints for topic
-  messages, account transactions and transaction lookup.
-- ENSv2 contracts and tooling on Sepolia for subnames and text records; the coin
-  type for Hedera address records.
+  messages, account transactions, transaction lookup, and network exchange rate;
+  plus HCS-14 agent identity (optional extra points).
+- ENSv2 contracts and tooling on Sepolia for subnames and text records; ENSIP-25,
+  ENSIP-26, ENSIP-28, and ENSIP-31 applicability; the coin type for Hedera address
+  records.
 - UPI payment link parameters (pa, pn, am, cu, tr, tn).
 
 Gate: I have read VERIFIED.md and every UNRESOLVED item has an owner.

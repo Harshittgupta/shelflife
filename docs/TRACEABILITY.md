@@ -22,6 +22,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §4.11 Handoff verification | `apps/api`, `apps/web` | Hash verification, timeout & dispute lock tests | Planned |
 | §4.12 Market agent treasury controller | `packages/agents`, `packages/policy` | Deterministic action order & fee band tests | Planned |
 | §4.13 Shop-to-shop trades (optional) | `apps/api`, `packages/escrow`, `packages/policy` | Opt-in, dual-bound & escrow settlement tests | Planned |
+| §4.14 Configuration defaults | `apps/api`, `packages/*`, `.env.example` | Config validation & integer money-unit tests | In Progress |
 | §5 Core data model | `apps/api` (migrations & queries) | Postgres schema migration & constraint tests | Planned |
 | §6 Key flows | `apps/api`, `packages/*` | End-to-end flow integration tests | Planned |
 | §7 Security | `.githooks/pre-commit`, `apps/api`, `packages/hedera`, `packages/policy` | Prompt-injection, replay, rate-limit & hook tests | In Progress |

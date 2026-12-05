@@ -12,5 +12,7 @@
 6. [ ] Recruit outside counterparties (other teams, friends, Discord) to buy on
        Hedera and pay for forecasts. List our own accounts in OUR_ACCOUNTS.
 7. [ ] Have a second person review docs/ESCROW_REVIEW.md before Phase 6 is passed.
-8. [ ] Record the demo video from live HashScan and ENS data.
-9. [ ] Submit at least one hour before the deadline. Select Hedera and ENS.
+8. [ ] Deploy a public live demo (API, PWA, and public dashboard) and verify the
+       live URL works end-to-end before submitting (required by ENS prize rules).
+9. [ ] Record the demo video from live HashScan and ENS data.
+10. [ ] Submit at least one hour before the deadline. Select Hedera and ENS.

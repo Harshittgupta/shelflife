@@ -45,19 +45,19 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
 ### §4.6 Money: two rails
 - [ ] Implement Rail A (UPI direct to shop): reserve stock for payment window, build `upi://pay` link and QR to shop's UPI VPA, confirm receipt by shop, hash optional UPI ref, issue handoff code only after confirmation, release expired reservations, open dispute on missed handoff (`§4.6`).
   - **Acceptance test:** Integration test verifies UPI URI parameters, confirms handoff code is withheld until shop confirms payment, verifies reservation release on timeout, and confirms zero INR custody or platform fee on Rail A.
-- [ ] Implement Rail B (Hedera native escrow): per-order 2-of-3 threshold-key escrow account (shop, buyer, arbiter) with USDC auto-association, state machine (`Created -> Funded -> Claimed -> Confirmed -> Released`, plus `Expired -> Refunded` and `Disputed -> Resolved`), Mirror Node funding verification, atomic release to shop + treasury, deadline refund, dispute lock, optional account deletion, and `ESCROW_PAUSED` / `MAX_FEE_BPS` / `PER_ORDER_MAX` enforcement (`§4.6`).
+- [ ] Implement Rail B (Hedera native escrow): per-order 2-of-3 threshold-key escrow account (shop, buyer/shared `BUYER_AGENT_ACCOUNT_ID`, arbiter; creation & auto-association paid by `MARKET_AGENT_ACCOUNT_ID`) with USDC auto-association, state machine (`Created -> Funded -> Claimed -> Confirmed -> Released`, plus `Expired -> Refunded` and `Disputed -> Resolved`), Mirror Node funding verification, atomic release to shop + `MARKET_AGENT_ACCOUNT_ID`, deadline refund, dispute lock, account deletion returning leftover HBAR to `MARKET_AGENT_ACCOUNT_ID`, and `ESCROW_PAUSED` / `MAX_FEE_BPS` / `PER_ORDER_MAX_PAISE` / `PER_TX_MAX_*` enforcement (`§4.6`).
   - **Acceptance test:** Hedera testnet integration test + unit state-machine tests verify 2-of-3 signature requirements, Mirror Node confirmation before `Funded`, atomic split transfer, `ESCROW_PAUSED` blocking arbiter signatures, and HCS sale publication for both rails.
 
 ### §4.7 Hedera layer
-- [ ] Implement Hedera SDK client, Mirror Node REST client, ECDSA agent accounts, 2-of-3 threshold-key treasury account, low-balance alerts, HCS topics with submit keys (`sales`, `orders`, `fees`, `costs`, `forecast-calls`, `agent-decisions`), size-limit off-chain hashing, and central signer module with allow-list, caps, and audit logs (`§4.7`).
+- [ ] Implement Hedera SDK client, Mirror Node REST client, ECDSA agent accounts (`MARKET_AGENT_ACCOUNT_ID` as primary earning/spending agent with profit sweep to 2-of-3 threshold-key treasury), `LOW_BALANCE_THRESHOLD_TINYBARS` alerts, 6 HCS topics with shared `HCS_SUBMIT_KEY` held by the relay, `ledger_payloads` table + public read-only API for oversized payloads, and central signer module with allow-list, caps, and audit logs (`§4.7`).
   - **Acceptance test:** Signer unit tests reject non-allow-listed destinations/tx types, amounts above cap, fees `> MAX_FEE_BPS`, and any call when `ESCROW_PAUSED=true`; Hedera testnet integration test posts and reads back an HCS sale message via Mirror Node without PII.
 
 ### §4.8 Forecast service behind x402
-- [ ] Implement `GET /forecast?shop=...&date=...` returning HTTP `402 Payment Required` (price, asset, network, pay-to account), verifying Hedera testnet payment on Mirror Node on retry, computing forecast strictly from real shop sales history (or returning low-confidence/refusal), logging to `forecast-calls` HCS topic, and tagging `OUR_ACCOUNTS` (`§4.8`).
+- [ ] Implement `GET /forecast?shop=...&date=...` returning HTTP `402 Payment Required` (`FORECAST_PRICE_USDC_UNITS=50000`, testnet USDC, paid to `MARKET_AGENT_ACCOUNT_ID`), verifying Hedera testnet payment on Mirror Node on retry, computing forecast strictly from real shop sales history (or returning low-confidence/refusal), logging to `forecast-calls` HCS topic, and tagging `OUR_ACCOUNTS` (`§4.8`).
   - **Acceptance test:** API test confirms unauthenticated/unpaid request returns `402` with payment instructions, paid request with verified Mirror Node tx returns real-history forecast or low-confidence notice, and `OUR_ACCOUNTS` calls are tagged and excluded from external revenue totals.
 
 ### §4.9 ENS identity (ENSv2 on Sepolia)
-- [ ] Implement ENSv2 subname issuance (`<shop>.<parent>`) on Sepolia via `viem`, setting Hedera address record (per `docs/VERIFIED.md` coin type) and text records (payment asset preference, fulfilment rate, completed handoffs, last updated, HCS topic + sequence number), updated in batches from live DB + Mirror Node data (`§4.9`).
+- [ ] Implement ENSv2 subname issuance (`<shop>.<parent>`) on Sepolia via `viem`, setting Hedera address record (per `docs/VERIFIED.md` coin type) and text records (ENSIP-25/26/28/31 records where applicable, payment asset preference, fulfilment rate, completed handoffs, last updated, HCS topic + sequence number), updated every `ENS_UPDATE_EVERY_N_SALES=5` or `ENS_UPDATE_INTERVAL_MINUTES=60` (plus admin-only manual trigger) from live DB + Mirror Node data (`§4.9`).
   - **Acceptance test:** Sepolia integration test + unit tests verify subname resolution, Hedera address record encoding, and batched text record updates citing real HCS sequence numbers.
 
 ### §4.10 Shop onboarding (light)
@@ -76,8 +76,12 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
 - [ ] Implement opt-in shop-to-shop batch trade proposals, dual-shop policy checks (floors/ceilings), Hedera escrow settlement, and HCS logging (`§4.13`).
   - **Acceptance test:** Integration test verifies trade is rejected unless both shops opted in and both floor/ceiling bounds pass, and settles via Rail B escrow with HCS record.
 
+### §4.14 Configuration defaults
+- [ ] Implement §4.14 configuration defaults (`INR_PER_USD`, integer paise & USDC 6-decimal units, `FEE_DEFAULT_BPS=200`, `MIN_FEE_BPS=100`, `MAX_FEE_BPS=500`, `FEE_STEP_BPS=50`, `FEE_MIN_INTERVAL_MINUTES=30`, `use_by` 24h/12h and `best_before` 6h/2h windows, `UPI_PAYMENT_WINDOW_MINUTES=15`, `FORECAST_PRICE_USDC_UNITS=50000`, `ENS_UPDATE_EVERY_N_SALES=5`, `ENS_UPDATE_INTERVAL_MINUTES=60`) (`§4.14`).
+  - **Acceptance test:** Config loader validates unit-explicit env vars with zero floats for money, and policy/pricing/escrow/ENS tests verify the configured defaults and overrides.
+
 ## §5 Core data model
-- [ ] Create Postgres migrations for all 15 tables: `shops`, `products`, `batches`, `listings`, `buyers`, `orders`, `payments`, `escrow_accounts`, `handoffs`, `disputes`, `shop_trades`, `agent_decisions`, `ledger_outbox`, `reconciliation_runs`, `idempotency_keys` (`§5`).
+- [ ] Create Postgres migrations for all 16 tables: `shops`, `products`, `batches`, `listings`, `buyers`, `orders`, `payments`, `escrow_accounts`, `handoffs`, `disputes`, `shop_trades`, `agent_decisions`, `ledger_outbox`, `ledger_payloads`, `reconciliation_runs`, `idempotency_keys` (`§5`).
   - **Acceptance test:** Migration up/down succeeds cleanly against CI Postgres service and schema constraints (FKs, unique idempotency keys, non-null audit columns) are verified by integration tests.
 
 ## §6 Key flows
@@ -105,7 +109,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Each phase gate passes before starting the next phase and `docs/TRACEABILITY.md` updates accordingly.
 
 ## §12 Verify before building
-- [ ] Research and record all §12 items (prize rules, Hedera threshold/atomic transfer/auto-association/deletion, testnet USDC token ID, x402 facilitator status, HCS limits/Mirror Node endpoints, ENSv2 Sepolia contracts & Hedera coin type, UPI link parameters) in `docs/VERIFIED.md` (`§12`).
+- [ ] Research and record all §12 items (prize rules, Hedera threshold/atomic transfer/auto-association/deletion, testnet USDC token ID, x402 facilitator status + external x402 input service for market agent, HCS limits/Mirror Node endpoints + network exchange rate + optional HCS-14, ENSv2 Sepolia contracts & ENSIP-25/26/28/31 & Hedera coin type, UPI link parameters) in `docs/VERIFIED.md` (`§12`).
   - **Acceptance test:** Every §12 row has a verified entry with official documentation URL and date checked in `docs/VERIFIED.md` before dependent code is written.
 
 ## §13 Changes from the original production plan
@@ -121,7 +125,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Git commit and tag history shows sequential `gate-N` tags corresponding to completed workflow phases.
 
 ## §16 Submission requirements
-- [ ] Prepare public GitHub history, demo video checklist, Hedera & ENS README integration sections with file paths and live links, `AI_ATTRIBUTION.md`, and final audit (`§16`).
+- [ ] Prepare public GitHub history, deployed live demo URL (API, PWA, and public dashboard), demo video checklist, Hedera & ENS README integration sections with file paths and live links, `AI_ATTRIBUTION.md`, and final audit (`§16`).
   - **Acceptance test:** Pre-submission audit (`p14-audit` & `p15-readme-submission`) verifies every README link, test reference, limitation, and `AI_ATTRIBUTION.md` row matches actual repo state.
 
 ## §17 Git workflow

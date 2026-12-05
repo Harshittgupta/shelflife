@@ -173,27 +173,42 @@ Native Hedera, no Solidity.
 
 - Each order gets its own escrow account whose key is a 2-of-3 threshold key:
   shop, buyer and platform arbiter. Any two can move the funds; no single party can.
+  ShelfLife-hosted buyers share the single `BUYER_AGENT_ACCOUNT_ID` account as their
+  escrow key (with per-buyer budgets tracked in Postgres); outside agents use their
+  own Hedera key.
+- Escrow account creation and the initial automatic token association reserve are
+  paid by `MARKET_AGENT_ACCOUNT_ID` and logged to the `costs` HCS topic. Leftover
+  HBAR returned on account deletion goes back to `MARKET_AGENT_ACCOUNT_ID`.
 - The escrow account is created with enough automatic token associations to
-  receive USDC. Allowed assets: HBAR and testnet USDC (token ID from
-  docs/VERIFIED.md only).
+  receive USDC. Allowed assets: testnet USDC (6-decimal base units, primary;
+  converted from INR paise via operator-set `INR_PER_USD` and recorded on each
+  order) and optional HBAR (converted via the Mirror Node network exchange rate,
+  to be verified in Phase 2). Token ID from `docs/VERIFIED.md` only. No floats for
+  money anywhere.
 - State machine (kept in Postgres, every transition writes an outbox event):
-  Created -> Funded -> Claimed -> Confirmed -> Released, with branches
-  Expired -> Refunded and Disputed -> Resolved.
+  `Created -> Funded -> Claimed -> Confirmed -> Released`, with branches
+  `Expired -> Refunded` and `Disputed -> Resolved`.
 - Operations:
   - fund: buyer transfers the order amount into the escrow account; confirmed on
     the Mirror Node before the order moves to Funded.
-  - confirm handoff: the shop scans the buyer's code (4.11).
-  - release: one atomic transfer from escrow paying the shop (amount minus fee)
-    and the treasury (fee), signed by shop + buyer, or shop + arbiter once the
-    handoff code is confirmed.
+  - issue handoff code: moves `Funded -> Claimed` when the handoff code is issued.
+  - confirm handoff: moves `Claimed -> Confirmed` when the shop scans a valid
+    handoff code (4.11). Buyer confirmation is optional and recorded, not required
+    for release.
+  - release: one atomic transfer from escrow paying the shop (`amount - fee`)
+    and `MARKET_AGENT_ACCOUNT_ID` (`fee`), signed by shop + buyer, or shop +
+    arbiter once the order is `Confirmed`.
   - refund after deadline: buyer + arbiter. The arbiter signs only when the policy
     engine confirms the deadline passed with no confirmed handoff.
-  - dispute: the arbiter signs nothing for that order until it is resolved.
-  - after settlement the escrow account may be deleted to return leftover HBAR.
-- Hard limits, enforced in the signer module: MAX_FEE_BPS, asset whitelist,
-  per-order maximum, and an ESCROW_PAUSED flag that makes the arbiter refuse all
-  signatures. The pause is enforced off-chain by the signer, not by the network;
-  say so in the README.
+  - dispute: a buyer who rejects the item refuses the handoff and opens a dispute
+    before the code is scanned; the arbiter signs nothing for that order until it
+    is resolved.
+  - after settlement the escrow account may be deleted to return leftover HBAR to
+    `MARKET_AGENT_ACCOUNT_ID`.
+- Hard limits, enforced in the signer module: `MAX_FEE_BPS`, asset whitelist,
+  `PER_ORDER_MAX_PAISE`, `PER_TX_MAX_TINYBARS`, `PER_TX_MAX_USDC_UNITS`, and an
+  `ESCROW_PAUSED` flag that makes the arbiter refuse all signatures. The pause is
+  enforced off-chain by the signer, not by the network; say so in the README.
 - Honest note: for buyers whose agent ShelfLife runs, the platform holds two of
   the three keys. The protection is fully trustless only for outside agents that
   hold their own keys.
@@ -205,17 +220,25 @@ Every sale on either rail is posted to HCS, so the public ledger covers both.
 - Network: testnet. Mirror Node REST is the read path for dashboards, ENS updates
   and reconciliation.
 - Accounts: shop agent(s), buyer agent(s), forecast agent, market agent, treasury,
-  arbiter. ECDSA keys so EVM tooling works.
+  arbiter. ECDSA keys so EVM tooling works. The market agent (`MARKET_AGENT_ACCOUNT_ID`)
+  is the primary earning/spending agent for the Hedera Most Profitable Agent track:
+  it receives escrow fees and all x402 forecast payments, pays for on-chain inputs
+  (escrow account creation, plus an external x402 data/inference input if verified in
+  Phase 2), publishes its revenue/cost ledger to HCS, and sweeps profit above a
+  working balance to `TREASURY_ACCOUNT_ID`. Optional HCS-14 identity verified in Phase 2.
 - Treasury account on a 2-of-3 threshold key.
 - Keys live in environment variables only, never in code, logs or commits.
   Signing happens only inside the signer module, which enforces an allow-list of
-  transaction types and destinations, per-transaction caps, MAX_FEE_BPS and
-  ESCROW_PAUSED, and logs every request with a reason and the requesting service.
+  transaction types and destinations, `PER_TX_MAX_TINYBARS`, `PER_TX_MAX_USDC_UNITS`,
+  `PER_ORDER_MAX_PAISE`, `MAX_FEE_BPS` and `ESCROW_PAUSED`, and logs every request
+  with a reason and the requesting service.
 - Each agent account pays its own network fees. Alert when a balance falls below
-  a threshold.
-- HCS topics with a submit key: sales, orders, fees, costs, forecast-calls,
-  agent-decisions. Messages stay under the size limit; larger payloads are stored
-  off-chain and referenced by hash.
+  `LOW_BALANCE_THRESHOLD_TINYBARS`.
+- HCS topics with one shared submit key (`HCS_SUBMIT_KEY`, held only by the outbox
+  relay): `sales`, `orders`, `fees`, `costs`, `forecast-calls`, `agent-decisions`.
+  Messages stay under the size limit; larger payloads are stored in Postgres table
+  `ledger_payloads (hash, json)` and served via a public read-only API so anyone
+  can verify the hash.
 
 Example HCS record (sale):
 
@@ -239,29 +262,34 @@ Never put names, phone numbers, UPI IDs or addresses on a public ledger.
 
 ### 4.8 Forecast service behind x402
 
-- GET /forecast?shop=...&date=... answers 402 Payment Required with price, asset,
-  network and pay-to account.
+- `GET /forecast?shop=...&date=...` answers `402 Payment Required` with price
+  (`FORECAST_PRICE_USDC_UNITS=50000`, i.e., `0.05` testnet USDC), asset (testnet
+  USDC), network (`hedera-testnet`), and pay-to account (`MARKET_AGENT_ACCOUNT_ID`).
 - The caller pays on Hedera testnet and retries with the payment proof. A verifier
   checks the transaction on the Mirror Node before returning data.
 - Inputs are the shop's real sales history. Too little history means a
   low-confidence response or a refusal. Never an invented forecast.
-- Every call is posted to the forecast-calls topic.
-- Calls from accounts listed in OUR_ACCOUNTS are tagged and excluded from reported
+- Every call is posted to the `forecast-calls` topic.
+- Calls from accounts listed in `OUR_ACCOUNTS` are tagged and excluded from reported
   revenue.
-- If docs/VERIFIED.md shows no usable x402 facilitator on Hedera, implement the
+- If `docs/VERIFIED.md` shows no usable x402 facilitator on Hedera, implement the
   402 handshake with direct Mirror Node verification and say so in the README.
 
 ### 4.9 ENS identity (ENSv2 on Sepolia)
 
-- Parent name registered on Sepolia (name in ENS_PARENT_NAME). Each approved shop
+- Parent name registered on Sepolia (name in `ENS_PARENT_NAME`). Each approved shop
   gets a subname, e.g. `<shop>.<parent name>`.
-- Records per shop:
-  - Hedera address record, using the coin type confirmed in docs/VERIFIED.md.
+- Records per shop (aligned with ENSIP-25, ENSIP-26, ENSIP-28, and ENSIP-31 where
+  applicable, verified in Phase 2):
+  - Hedera address record, using the coin type confirmed in `docs/VERIFIED.md`.
   - Text records: payment asset preference, fulfilment rate, completed handoffs,
-    last updated, HCS topic and sequence number proving the history.
-- Records update from live data after confirmed sales, batched (for example every
-  N sales or hourly) to limit transactions.
-- Use whatever ENSv2 contracts and tooling docs/VERIFIED.md confirms for Sepolia.
+    last updated, HCS topic and sequence number proving the history, plus any
+    verified ENSIP-25/26/28/31 agent identity/ownership/payment records.
+- Records update from live data after confirmed sales, batched every
+  `ENS_UPDATE_EVERY_N_SALES=5` confirmed sales or every
+  `ENS_UPDATE_INTERVAL_MINUTES=60` minutes, whichever comes first (skipped if
+  nothing changed), plus an admin-only manual trigger for the demo.
+- Use whatever ENSv2 contracts and tooling `docs/VERIFIED.md` confirms for Sepolia.
   If ENSv2 is not usable there, stop and ask before falling back.
 - README states plainly: identity lives on Ethereum (Sepolia), money lives on
   Hedera, and the link is the address record plus the HCS topic and sequence
@@ -281,26 +309,37 @@ outside agents register for an API key with a spend cap.
 
 ### 4.11 Handoff verification
 
-- After payment (UPI confirmed by shop, or escrow Funded), the buyer gets a
-  one-time code and QR. Only its hash is stored.
-- The shop scans or enters the code; the buyer's confirmation is a second signal.
-- The pickup window is tied to the item's remaining shelf time.
+- After payment (UPI confirmed by shop, or escrow `Funded`), the buyer gets a
+  one-time code and QR, moving Hedera escrow `Funded -> Claimed`. Only the code
+  hash is stored.
+- The shop scans or enters a valid code, moving Hedera escrow `Claimed -> Confirmed`.
+  The buyer's confirmation is optional and recorded, not required for release.
+- The pickup window is tied to the item's remaining shelf time (see §4.14).
 - No confirmation by the deadline:
-  - Hedera rail: automatic refund through the escrow flow; stock returns with a flag.
+  - Hedera rail: automatic refund through the escrow flow (`Expired -> Refunded`);
+    stock returns with a flag.
   - UPI rail: a dispute opens and the shop is flagged; repeated flags lower its score.
-- Dispute path for "item was not as described," with photo evidence and a human
-  arbiter. A disputed order cannot release.
+- Dispute path for "item was not as described": a buyer who rejects the item
+  refuses the handoff and opens a dispute before the code is scanned, with photo
+  evidence and a human arbiter. A disputed order cannot release.
 
 ### 4.12 Market agent treasury controller
 
-A deterministic control loop, not a free-form LLM choice.
+A deterministic control loop, not a free-form LLM choice. The market agent
+(`MARKET_AGENT_ACCOUNT_ID`) is the earning/spending agent for the Hedera Most
+Profitable Agent prize track: it receives Rail B escrow fees and all x402 forecast
+payments, pays on-chain for escrow account creations (plus an external x402 data
+or inference input if one is verified in Phase 2), logs all revenue and costs to
+HCS, and sweeps profit above a configured working balance to the 2-of-3 treasury
+(`TREASURY_ACCOUNT_ID`).
 
 - Inputs: account balances, trailing 7-day revenue, inference and network costs,
   runway estimate.
 - Actions, in order: switch to a cheaper model tier, reduce non-essential data
-  calls, raise the fee within the configured band and below MAX_FEE_BPS.
-- A fee change needs a minimum interval and a maximum step.
-- Every action posts a fees or costs record to HCS with the reason.
+  calls, raise the fee within `[MIN_FEE_BPS, MAX_FEE_BPS]` (defaults:
+  `FEE_DEFAULT_BPS=200`, `MIN_FEE_BPS=100`, `MAX_FEE_BPS=500`).
+- A fee change respects `FEE_MIN_INTERVAL_MINUTES=30` and `FEE_STEP_BPS=50`.
+- Every action posts a `fees` or `costs` record to HCS with the reason.
 - The LLM may explain a decision in text but never chooses the numbers.
 
 ### 4.13 Shop-to-shop trades (optional, build last)
@@ -310,6 +349,52 @@ faster. Both owners must have enabled this. The policy engine checks both floors
 and ceilings. Settlement runs through the Hedera escrow flow (4.6, Rail B)
 between the two shop accounts, recorded to HCS.
 
+### 4.14 Configuration defaults
+
+All defaults below are configurable via environment variables or configuration and
+reflect conservative prototype settings (not regulatory advice):
+
+1. **Build order (§11):** Follow the `Order` column in §11 strictly. Workflow file
+   numbers (`p01`–`p15`) are IDs only; running `p15` before `p14` is intentional.
+2. **Currency and units:** Store all INR listing prices and floors as integer
+   **paise** (no floats for money anywhere). Rail B orders price in testnet USDC
+   (6-decimal integer base units) using an operator-set `INR_PER_USD` rate
+   recorded on each order and documented in the README as a fixed demo rate.
+   Optional HBAR orders convert using the Hedera network exchange rate from the
+   Mirror Node (endpoint verified in Phase 2). Limits use explicit units:
+   `PER_ORDER_MAX_PAISE`, `PER_TX_MAX_TINYBARS`, `PER_TX_MAX_USDC_UNITS`,
+   `LOW_BALANCE_THRESHOLD_TINYBARS`.
+3. **Escrow payer & buyer keys:** `MARKET_AGENT_ACCOUNT_ID` pays escrow
+   `AccountCreateTransaction` fees and auto-association reserves (logged to `costs`),
+   and receives leftover HBAR when an escrow account is deleted. ShelfLife-hosted
+   buyers share `BUYER_AGENT_ACCOUNT_ID` as their escrow key while per-buyer
+   budgets are enforced in Postgres; outside agents use their own Hedera key.
+4. **Escrow handoff transitions:** `Funded -> Claimed` when the handoff code is
+   issued; `Claimed -> Confirmed` when the shop scans a valid code. Buyer
+   confirmation is optional and recorded, not required for release. Release
+   (shop + arbiter) executes on `Confirmed`. A buyer rejecting the item refuses
+   handoff and opens a dispute before code scan.
+5. **Fee parameters:** `FEE_DEFAULT_BPS=200`, `MIN_FEE_BPS=100`, `MAX_FEE_BPS=500`,
+   `FEE_STEP_BPS=50`, `FEE_MIN_INTERVAL_MINUTES=30`.
+6. **Food safety & payment windows (conservative prototype defaults):**
+   - `use_by`: delist `24 h` before expiry; pickup must finish `12 h` before expiry.
+   - `best_before`: delist `6 h` before expiry; pickup must finish `2 h` before expiry.
+   - Cold-chain categories excluded unless the shop has the approved flag.
+   - `UPI_PAYMENT_WINDOW_MINUTES=15`.
+7. **HCS & oversized payloads:** One shared `HCS_SUBMIT_KEY` for all six topics,
+   held only by the outbox relay. Oversized payloads are stored in Postgres table
+   `ledger_payloads (hash, json)` and served via a public read-only API for hash
+   verification.
+8. **x402 forecast:** Priced in testnet USDC (`FORECAST_PRICE_USDC_UNITS=50000`,
+   i.e., `0.05 USDC`), paid to `MARKET_AGENT_ACCOUNT_ID`.
+9. **ENS batching:** Update ENS records every `ENS_UPDATE_EVERY_N_SALES=5`
+   confirmed sales or every `ENS_UPDATE_INTERVAL_MINUTES=60` minutes, whichever
+   comes first (skipped if unchanged), plus an admin-only manual trigger for the
+   demo.
+10. **Environment config:** All variable names in `.env.example` (empty values
+    only) follow these unit-explicit names plus `DATABASE_READ_URL`, `PORT`,
+    `UPLOAD_DIR`, `VITE_API_URL`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`.
+
 ## 5. Core data model
 
 | Table | Key fields |
@@ -317,16 +402,17 @@ between the two shop accounts, recorded to HCS.
 | shops | id, ens_label, hedera_account, upi_vpa, fssai_licence, status, floor_policy, approved_by, approved_at, flags |
 | products | id, gtin, name, category, shelf_rules |
 | batches | id, shop_id, product_id, expiry_date, date_type, qty, photo_ref, captured_by, captured_at |
-| listings | id, batch_id, list_price, params, current_price, status |
-| buyers | id, type, hedera_account, daily_limit, rules |
-| orders | id, listing_id, buyer_id, qty, price, rail, status, deadline |
+| listings | id, batch_id, list_price_paise, params, current_price_paise, status |
+| buyers | id, type, hedera_account, daily_limit_paise, rules |
+| orders | id, listing_id, buyer_id, qty, price_paise, inr_per_usd, asset, amount_base_units, rail, status, deadline |
 | payments | id, order_id, rail, external_ref_hash, status |
 | escrow_accounts | id, order_id, hedera_account, asset, amount, state |
 | handoffs | id, order_id, code_hash, shop_confirmed_at, buyer_confirmed_at |
 | disputes | id, order_id, reason, evidence_ref, status, resolved_by |
-| shop_trades | id, from_shop, to_shop, batch_id, price, status (optional, 4.13) |
+| shop_trades | id, from_shop, to_shop, batch_id, price_paise, status (optional, 4.13) |
 | agent_decisions | id, agent, prompt_version, inputs_hash, tool_call, outcome, ts |
 | ledger_outbox | id, event, payload, hcs_topic, hcs_seq, published_at |
+| ledger_payloads | hash, json, created_at |
 | reconciliation_runs | id, started_at, finished_at, flags_json |
 | idempotency_keys | key, endpoint, response_hash, created_at |
 
@@ -401,8 +487,9 @@ between the two shop accounts, recorded to HCS.
 
 ## 11. Build plan for the remaining window
 
-Must-have phases first. If time runs out, stop at the end of a phase with a
-working product.
+Must-have phases first (follow the `Order` column strictly; workflow file numbers
+are IDs only, and `p15` before `p14` is intentional). If time runs out, stop at
+the end of a phase with a working product.
 
 | Order | Phase | Workflow file | Model | Approx. time | Priority |
 |---|---|---|---|---|---|
@@ -433,9 +520,9 @@ counterparties starts on day one.
 | Hedera and ENS prize track rules for this event | Avoid disqualification (network, Solidity, revenue rules) |
 | Threshold key accounts, multi-party transfer atomicity, automatic token associations, account deletion | Escrow design (4.6) |
 | Testnet USDC token ID on Hedera, from the issuer's published information | Never invent token IDs |
-| x402 on Hedera: facilitator, assets, SDK | Decides whether we build the handshake ourselves |
-| HCS message size limit, topic submit keys, Mirror Node endpoints for topic messages and transactions | Ledger and reconciliation |
-| ENSv2 contracts and tooling on Sepolia; Hedera coin type for address records | ENS design (4.9) |
+| x402 on Hedera: facilitator, assets, SDK; external x402 service the market agent can pay for an input | Decides whether we build the handshake ourselves and gives the market agent a real on-chain input cost |
+| HCS message size limit, topic submit keys, Mirror Node endpoints for topic messages, transactions, and network exchange rate; optional HCS-14 agent identity | Ledger, reconciliation, optional HBAR conversion, and prize extra points |
+| ENSv2 contracts and tooling on Sepolia; ENSIP-25, ENSIP-26, ENSIP-28, ENSIP-31 records; Hedera coin type for address records | ENS design (4.9) |
 | UPI payment link parameters | Rail A |
 
 ## 13. Changes from the original production plan
@@ -476,6 +563,9 @@ Human-only tasks are listed in docs/HUMAN_TASKS.md. Never paste keys into a prom
 
 - Public GitHub repo built from scratch inside the window, with regular small
   commits. No bulk dumps.
+- Public live demo deployed (API, PWA, and public dashboard) before submitting,
+  with a working URL included in the submission (required by ENS rules; video
+  alone does not qualify).
 - Demo video within the length limit on the submission form, showing live
   HashScan transactions, live ENS records changing after a sale, and real packets
   from a real shop.
