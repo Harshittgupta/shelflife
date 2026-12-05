@@ -18,7 +18,7 @@ export interface SaleHcsRecord {
 
 export interface GenericHcsRecord {
   v: 1;
-  type: 'order' | 'fee' | 'cost' | 'forecast_call' | 'agent_decision';
+  type: 'order' | 'fee' | 'cost' | 'forecast_call' | 'agent_decision' | 'system_check';
   outboxId?: number | undefined;
   ts: string;
   [key: string]: unknown;
@@ -100,4 +100,57 @@ export function buildSaleHcsRecord(input: Omit<SaleHcsRecord, 'v' | 'type'>): Sa
   };
   assertNoPiiPayload(record as unknown as Record<string, unknown>);
   return record;
+}
+
+/**
+ * Return false for operational verification records (`type === 'system_check'` or
+ * `event === 'hcs_relay_smoke_check'`) so they are excluded from all revenue/cost totals,
+ * dashboard metrics, and README figures.
+ */
+export function isCountedLedgerRecord(record: Record<string, unknown>): boolean {
+  if (record['type'] === 'system_check') return false;
+  if (record['event'] === 'hcs_relay_smoke_check') return false;
+  return true;
+}
+
+export interface LedgerTotalsSummary {
+  countedRecords: number;
+  excludedVerificationRecords: number;
+  revenueByAsset: Record<string, bigint>;
+  costsByAsset: Record<string, bigint>;
+}
+
+/** Summarize revenue and costs from HCS records while excluding verification/smoke-check rows. */
+export function summarizeRevenueAndCosts(
+  records: ReadonlyArray<Record<string, unknown>>,
+): LedgerTotalsSummary {
+  const revenueByAsset: Record<string, bigint> = {};
+  const costsByAsset: Record<string, bigint> = {};
+  let countedRecords = 0;
+  let excludedVerificationRecords = 0;
+
+  for (const record of records) {
+    if (!isCountedLedgerRecord(record)) {
+      excludedVerificationRecords += 1;
+      continue;
+    }
+    countedRecords += 1;
+    const asset = typeof record['asset'] === 'string' ? record['asset'] : 'UNKNOWN';
+    const rawAmount = record['amount'];
+    if (
+      typeof rawAmount !== 'string' &&
+      typeof rawAmount !== 'number' &&
+      typeof rawAmount !== 'bigint'
+    ) {
+      continue;
+    }
+    const amount = BigInt(rawAmount);
+    if (record['type'] === 'fee' || record['type'] === 'forecast_call') {
+      revenueByAsset[asset] = (revenueByAsset[asset] ?? 0n) + amount;
+    } else if (record['type'] === 'cost') {
+      costsByAsset[asset] = (costsByAsset[asset] ?? 0n) + amount;
+    }
+  }
+
+  return { countedRecords, excludedVerificationRecords, revenueByAsset, costsByAsset };
 }

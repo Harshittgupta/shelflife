@@ -52,8 +52,8 @@ export async function verifyLiveTestnetHcs(envPath = resolve(process.cwd(), '.en
 
     const record = {
       v: 1,
-      type: 'cost',
-      event: 'hcs_relay_smoke_check',
+      type: 'system_check',
+      event: 'hcs_system_check',
       payerAccount: marketAccountId,
       treasuryAccount: (envMap['TREASURY_ACCOUNT_ID'] ?? '').trim(),
       ts: new Date().toISOString(),

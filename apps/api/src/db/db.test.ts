@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -17,9 +19,27 @@ import {
   type OrderStatus,
 } from '../index.js';
 
-const DATABASE_URL = process.env['DATABASE_URL'];
-if (process.env['CI'] === 'true' && !DATABASE_URL) {
-  throw new Error('DATABASE_URL must be configured in CI for Postgres integration tests');
+function resolveTestDatabaseUrl(): string | undefined {
+  const fromEnv = process.env['TEST_DATABASE_URL']?.trim();
+  if (fromEnv) return fromEnv;
+
+  // Locally, read TEST_DATABASE_URL only (never DATABASE_URL) from repo root .env if present.
+  const envPath = resolve(process.cwd(), '.env');
+  if (!existsSync(envPath)) return undefined;
+  for (const line of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('TEST_DATABASE_URL=')) {
+      const val = trimmed.slice('TEST_DATABASE_URL='.length).trim();
+      return val || undefined;
+    }
+  }
+  return undefined;
+}
+
+const TEST_DATABASE_URL = resolveTestDatabaseUrl();
+if (process.env['CI'] === 'true' && !TEST_DATABASE_URL) {
+  throw new Error('TEST_DATABASE_URL must be configured in CI for Postgres integration tests');
 }
 
 describe('database transitions & idempotency helpers (unit)', () => {
@@ -110,16 +130,16 @@ describe('database transitions & idempotency helpers (unit)', () => {
   });
 });
 
-describe.skipIf(!DATABASE_URL)('postgres schema, outbox & idempotency (integration)', () => {
+describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (integration)', () => {
   let pools: DbPools;
 
   beforeAll(async () => {
-    if (!DATABASE_URL) {
-      throw new Error('DATABASE_URL required');
+    if (!TEST_DATABASE_URL) {
+      throw new Error('TEST_DATABASE_URL required');
     }
     pools = createDbPools({
-      writeUrl: DATABASE_URL,
-      readUrl: process.env['DATABASE_READ_URL'] ?? DATABASE_URL,
+      writeUrl: TEST_DATABASE_URL,
+      readUrl: TEST_DATABASE_URL,
     });
     // Ensure a clean migration cycle
     await migrateDown(pools.writePool, 100);

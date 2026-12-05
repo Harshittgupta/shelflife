@@ -28,6 +28,7 @@ jobs:
     env:
       DATABASE_URL: postgres://shelflife:shelflife_test@localhost:5432/shelflife_test
       DATABASE_READ_URL: postgres://shelflife:shelflife_test@localhost:5432/shelflife_test
+      TEST_DATABASE_URL: postgres://shelflife:shelflife_test@localhost:5432/shelflife_test
 
     steps:
       - name: Checkout

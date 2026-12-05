@@ -15,8 +15,10 @@ import {
   buildSaleHcsRecord,
   checkAgentBalances,
   findOutboxSequenceInMessages,
+  isCountedLedgerRecord,
   provisionHcsTopicsInEnvFile,
   provisionTreasuryAccountInEnvFile,
+  summarizeRevenueAndCosts,
   type OutboxRow,
   type SignerAuditEntry,
 } from './index.js';
@@ -217,6 +219,25 @@ describe('HCS records PII schema scan & publisher (§4.7, §8)', () => {
         assertNoPiiPayload(bad);
       }).toThrow(PiiLeakError);
     }
+  });
+
+  it('excludes system_check and hcs_relay_smoke_check records from revenue and cost totals', () => {
+    const records: Array<Record<string, unknown>> = [
+      { v: 1, type: 'system_check', event: 'hcs_system_check', amount: '9999', asset: 'USDC' },
+      { v: 1, type: 'cost', event: 'hcs_relay_smoke_check', amount: '9999', asset: 'USDC' },
+      { v: 1, type: 'fee', amount: '50000', asset: 'USDC' },
+      { v: 1, type: 'cost', amount: '10000', asset: 'USDC' },
+    ];
+
+    expect(isCountedLedgerRecord(records[0] ?? {})).toBe(false);
+    expect(isCountedLedgerRecord(records[1] ?? {})).toBe(false);
+    expect(isCountedLedgerRecord(records[2] ?? {})).toBe(true);
+
+    const summary = summarizeRevenueAndCosts(records);
+    expect(summary.excludedVerificationRecords).toBe(2);
+    expect(summary.countedRecords).toBe(2);
+    expect(summary.revenueByAsset['USDC']).toBe(50_000n);
+    expect(summary.costsByAsset['USDC']).toBe(10_000n);
   });
 
   it('stores oversized payloads (>1024 bytes) off-chain by hash and submits compact envelope', async () => {

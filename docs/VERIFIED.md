@@ -212,3 +212,12 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
   - Web search summaries referencing NPCI UPI Linking Specification (primary NPCI PDF was not directly fetched in this session; see **UNRESOLVED / Action** below).
 - **Date checked:** 2026-12-05
 - **Confidence:** Medium (**UNRESOLVED** for primary NPCI PDF verification; **Owner: Project Lead** — will verify a generated `upi://pay` QR/link on an Indian UPI app with the first recruited real shop per `docs/HUMAN_TASKS.md` task 5 / Phase 9).
+
+
+---
+
+## 8. Testnet HCS Bootstrap Verification Notes (`0.0.11748088`)
+
+- **Date checked:** 2026-12-05
+- **Topic `0.0.11748088` (`costs`):** Sequence numbers `1` and `2` are `hcs_relay_smoke_check` verification messages published during Phase 5 (`p07-hedera-hcs`) with **no monetary amounts**.
+- **Exclusion rule:** Any HCS record with `type: "system_check"` or `event: "hcs_relay_smoke_check"` is strictly excluded from all revenue/cost totals, dashboard aggregates, treasury calculations, and README figures (`isCountedLedgerRecord` / `summarizeRevenueAndCosts` in `packages/hedera/src/records.ts`).
