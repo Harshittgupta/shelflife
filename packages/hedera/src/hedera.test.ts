@@ -1,0 +1,535 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PrivateKey } from '@hiero-ledger/sdk';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  HCS_MAX_MESSAGE_BYTES,
+  HcsPublisher,
+  HederaSigner,
+  MirrorNodeClient,
+  OutboxRelay,
+  PiiLeakError,
+  SignerPolicyError,
+  assertNoPiiPayload,
+  buildSaleHcsRecord,
+  checkAgentBalances,
+  findOutboxSequenceInMessages,
+  provisionHcsTopicsInEnvFile,
+  provisionTreasuryAccountInEnvFile,
+  type OutboxRow,
+  type SignerAuditEntry,
+} from './index.js';
+
+const tempDirs: string[] = [];
+
+function createTempEnv(content: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'shelflife-hedera-'));
+  tempDirs.push(dir);
+  const envPath = join(dir, '.env');
+  writeFileSync(envPath, content, 'utf8');
+  return envPath;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function buildTestSigner(overrides?: { escrowPaused?: boolean; maxFeeBps?: number }) {
+  const logs: SignerAuditEntry[] = [];
+  const shopKey = PrivateKey.generateECDSA().toStringDer();
+  const buyerKey = PrivateKey.generateECDSA().toStringDer();
+  const arbiterKey = PrivateKey.generateECDSA().toStringDer();
+  const marketKey = PrivateKey.generateECDSA().toStringDer();
+  const submitKey = PrivateKey.generateECDSA().toStringDer();
+
+  const signer = new HederaSigner({
+    accounts: {
+      shop: { accountId: '0.0.1001', privateKey: shopKey },
+      buyer: { accountId: '0.0.1002', privateKey: buyerKey },
+      market: { accountId: '0.0.1003', privateKey: marketKey },
+      arbiter: { accountId: '0.0.1004', privateKey: arbiterKey },
+    },
+    treasuryAccountId: '0.0.2000',
+    hcsSubmitKey: submitKey,
+    hcsTopicIds: ['0.0.3001'],
+    perTxMaxTinybars: 100_000_000n, // 1 HBAR
+    perTxMaxUsdcUnits: 10_000_000n, // 10 USDC
+    maxFeeBps: overrides?.maxFeeBps ?? 500,
+    escrowPaused: overrides?.escrowPaused ?? false,
+    onAuditLog: (entry) => logs.push(entry),
+  });
+
+  return { signer, logs, keys: [shopKey, buyerKey, arbiterKey, marketKey, submitKey] };
+}
+
+describe('HederaSigner guardrails (§4.4 layer 2, §4.7)', () => {
+  it('rejects destination not on allow-list, amount over cap, disallowed txType, and MAX_FEE_BPS breach', () => {
+    const { signer, logs, keys } = buildTestSigner();
+
+    // Unknown destination rejected
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'payout',
+        role: 'buyer',
+        txType: 'crypto_transfer',
+        destination: '0.0.999999',
+        asset: 'HBAR',
+        amountBaseUnits: 1000n,
+      }),
+    ).toThrow(SignerPolicyError);
+
+    // Amount over tinybars cap rejected
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'over-cap hbar',
+        role: 'buyer',
+        txType: 'crypto_transfer',
+        destination: '0.0.1001',
+        asset: 'HBAR',
+        amountBaseUnits: 100_000_001n,
+      }),
+    ).toThrow(/PER_TX_MAX_TINYBARS/);
+
+    // Amount over USDC cap rejected
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'over-cap usdc',
+        role: 'buyer',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'USDC',
+        amountBaseUnits: 10_000_001n,
+      }),
+    ).toThrow(/PER_TX_MAX_USDC_UNITS/);
+
+    // Disallowed txType rejected
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'bad tx',
+        role: 'market',
+        txType: 'contract_call',
+        destination: '0.0.1001',
+      }),
+    ).toThrow(/not on signer allow-list/);
+
+    // Fee above MAX_FEE_BPS rejected
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'high fee',
+        role: 'arbiter',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'USDC',
+        amountBaseUnits: 1_000_000n,
+        feeBps: 501,
+      }),
+    ).toThrow(/MAX_FEE_BPS/);
+
+    // Valid allow-listed request succeeds
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'valid settlement',
+        role: 'shop',
+        txType: 'token_transfer',
+        destination: '0.0.1003',
+        asset: 'USDC',
+        amountBaseUnits: 50_000n,
+        feeBps: 200,
+      }),
+    ).not.toThrow();
+
+    // Every request logged with reason and requestingService, and zero key material leaked
+    expect(logs).toHaveLength(6);
+    const serializedLogs = JSON.stringify(logs);
+    for (const k of keys) {
+      expect(serializedLogs).not.toContain(k);
+    }
+  });
+
+  it('refuses arbiter and escrow signing when ESCROW_PAUSED=true', () => {
+    const { signer } = buildTestSigner({ escrowPaused: true });
+
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'release escrow',
+        role: 'arbiter',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'USDC',
+        amountBaseUnits: 100_000n,
+        isEscrowOperation: true,
+      }),
+    ).toThrow(/ESCROW_PAUSED=true/);
+
+    // Non-escrow HCS submit still works while escrow is paused
+    expect(() =>
+      signer.authorize({
+        requestingService: 'outbox-relay',
+        reason: 'publish sale',
+        role: 'hcs_submit',
+        txType: 'hcs_submit',
+        destination: '0.0.3001',
+        asset: 'HCS',
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe('HCS records PII schema scan & publisher (§4.7, §8)', () => {
+  it('accepts valid §4.7 sale record and rejects any personal fields or VPA/phone leaks', () => {
+    const valid = buildSaleHcsRecord({
+      orderId: 'ord-1',
+      shopEns: 'ram-kirana.shelflife.eth',
+      batchHash: '0xabc123',
+      amount: '5000',
+      asset: 'INR',
+      rail: 'upi_direct',
+      feeAmount: '0',
+      paymentRef: '0xdeadbeef',
+      ts: '2026-12-05T15:00:00.000Z',
+    });
+    expect(valid.v).toBe(1);
+
+    const badPayloads: Array<Record<string, unknown>> = [
+      { v: 1, type: 'sale', shopName: 'Ram Kirana', ts: '2026-12-05T00:00:00Z' },
+      { v: 1, type: 'sale', upiVpa: 'ram@okicici', ts: '2026-12-05T00:00:00Z' },
+      { v: 1, type: 'sale', paymentRef: 'ram@okicici', ts: '2026-12-05T00:00:00Z' },
+      { v: 1, type: 'sale', nested: { phone: '9876543210' }, ts: '2026-12-05T00:00:00Z' },
+      { v: 1, type: 'sale', note: 'call +91 9876543210', ts: '2026-12-05T00:00:00Z' },
+      { v: 1, type: 'sale', fssaiLicence: '123456', ts: '2026-12-05T00:00:00Z' },
+    ];
+
+    for (const bad of badPayloads) {
+      expect(() => {
+        assertNoPiiPayload(bad);
+      }).toThrow(PiiLeakError);
+    }
+  });
+
+  it('stores oversized payloads (>1024 bytes) off-chain by hash and submits compact envelope', async () => {
+    const stored: Array<{ hash: string; payload: Record<string, unknown> }> = [];
+    const submitted: string[] = [];
+
+    const publisher = new HcsPublisher({
+      transport: {
+        submitMessage: (_topicId, msg) => {
+          submitted.push(msg);
+          return Promise.resolve({ sequenceNumber: 42, transactionId: '0.0.100@1.2' });
+        },
+      },
+      storeOversizedPayload: (hash, payload) => {
+        stored.push({ hash, payload });
+        return Promise.resolve();
+      },
+    });
+
+    const largeRecord = {
+      v: 1,
+      type: 'agent_decision',
+      outboxId: 7,
+      detail: 'x'.repeat(1200),
+      ts: '2026-12-05T15:00:00.000Z',
+    };
+
+    const result = await publisher.publish({
+      topicId: '0.0.3006',
+      record: largeRecord,
+      reason: 'oversized decision',
+      requestingService: 'outbox-relay',
+    });
+
+    expect(result.offchain).toBe(true);
+    expect(result.sequenceNumber).toBe(42);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.hash).toBe(result.payloadHash);
+    expect(Buffer.byteLength(submitted[0] ?? '', 'utf8')).toBeLessThanOrEqual(
+      HCS_MAX_MESSAGE_BYTES,
+    );
+    expect(JSON.parse(submitted[0] ?? '{}')).toMatchObject({
+      v: 1,
+      type: 'agent_decision',
+      outboxId: 7,
+      payloadHash: result.payloadHash,
+      offchain: true,
+    });
+  });
+});
+
+describe('OutboxRelay reliability (§4.2, §4.7)', () => {
+  it('publishes exactly once under transient failure and exponential backoff retry', async () => {
+    const rows: Array<OutboxRow & { hcs_seq: number | null }> = [
+      {
+        id: 1,
+        event: 'sale_settled',
+        payload: { orderId: 'ord-1', amount: '5000', ts: '2026-12-05T15:00:00.000Z' },
+        hcs_topic: 'sales',
+        hcs_seq: null,
+      },
+    ];
+    let currentTime = 10_000;
+    let attempts = 0;
+
+    const publisher = new HcsPublisher({
+      transport: {
+        submitMessage: () => {
+          attempts += 1;
+          if (attempts === 1) {
+            return Promise.reject(new Error('transient network error'));
+          }
+          return Promise.resolve({ sequenceNumber: 99, transactionId: '0.0.100@1.2' });
+        },
+      },
+      storeOversizedPayload: () => Promise.resolve(),
+    });
+
+    const relay = new OutboxRelay({
+      store: {
+        fetchUnpublished: () => Promise.resolve(rows.filter((r) => r.hcs_seq === null)),
+        markPublished: (id, seq) => {
+          const row = rows.find((r) => r.id === id);
+          if (row) row.hcs_seq = seq;
+          return Promise.resolve();
+        },
+      },
+      publisher,
+      topicMap: { sales: '0.0.5001' },
+      baseBackoffMs: 5000,
+      nowMs: () => currentTime,
+    });
+
+    // Attempt 1 fails -> row stays unpublished
+    const run1 = await relay.runOnce();
+    expect(run1).toMatchObject({ published: 0, failed: 1 });
+    expect(rows[0]?.hcs_seq).toBeNull();
+
+    // Immediately re-running inside backoff window skips without calling transport
+    currentTime += 1000;
+    const run2 = await relay.runOnce();
+    expect(run2).toMatchObject({ published: 0, skippedBackoff: 1 });
+    expect(attempts).toBe(1);
+
+    // After backoff expires, retry succeeds once and marks row published
+    currentTime += 5000;
+    const run3 = await relay.runOnce();
+    expect(run3).toMatchObject({ published: 1, failed: 0 });
+    expect(rows[0]?.hcs_seq).toBe(99);
+    expect(attempts).toBe(2);
+
+    // Running again after confirmation does nothing
+    const run4 = await relay.runOnce();
+    expect(run4).toMatchObject({ published: 0, recovered: 0 });
+    expect(attempts).toBe(2);
+  });
+
+  it('survives a crash mid-publish by recovering sequence from Mirror Node without re-submitting', async () => {
+    const rows: Array<OutboxRow & { hcs_seq: number | null }> = [
+      {
+        id: 11,
+        event: 'fee_charged',
+        payload: { feeAmount: '100', ts: '2026-12-05T15:00:00.000Z' },
+        hcs_topic: 'fees',
+        hcs_seq: null,
+      },
+    ];
+    let submitCount = 0;
+
+    const publisher = new HcsPublisher({
+      transport: {
+        submitMessage: () => {
+          submitCount += 1;
+          return Promise.resolve({ sequenceNumber: 77, transactionId: '0.0.100@1.3' });
+        },
+      },
+      storeOversizedPayload: () => Promise.resolve(),
+    });
+
+    // Simulate Mirror Node already has outboxId 11 at sequence 55 from pre-crash publish
+    const mirrorMessages = [
+      {
+        consensus_timestamp: '1796480000.000000000',
+        message: Buffer.from(JSON.stringify({ v: 1, type: 'fee', outboxId: 11 })).toString(
+          'base64',
+        ),
+        sequence_number: 55,
+        topic_id: '0.0.5003',
+        text: JSON.stringify({ v: 1, type: 'fee', outboxId: 11 }),
+        json: { v: 1, type: 'fee', outboxId: 11 },
+      },
+    ];
+
+    const relay = new OutboxRelay({
+      store: {
+        fetchUnpublished: () => Promise.resolve(rows.filter((r) => r.hcs_seq === null)),
+        markPublished: (id, seq) => {
+          const row = rows.find((r) => r.id === id);
+          if (row) row.hcs_seq = seq;
+          return Promise.resolve();
+        },
+      },
+      publisher,
+      topicMap: { fees: '0.0.5003' },
+      findPublishedByOutboxId: (_topicId, outboxId) =>
+        Promise.resolve(findOutboxSequenceInMessages(mirrorMessages, outboxId)),
+    });
+
+    const res = await relay.runOnce();
+    expect(res).toMatchObject({ recovered: 1, published: 0 });
+    expect(submitCount).toBe(0);
+    expect(rows[0]?.hcs_seq).toBe(55);
+  });
+});
+
+describe('MirrorNodeClient pagination & low-balance alerts (§4.7)', () => {
+  it('follows links.next across topic message and transaction pages and flags low balances', async () => {
+    const responses: Record<string, unknown> = {
+      'https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.3001/messages?limit=1': {
+        messages: [
+          {
+            consensus_timestamp: '100.1',
+            message: Buffer.from(JSON.stringify({ v: 1, outboxId: 1 })).toString('base64'),
+            sequence_number: 1,
+            topic_id: '0.0.3001',
+          },
+        ],
+        links: { next: '/api/v1/topics/0.0.3001/messages?sequencenumber=gt:1' },
+      },
+      'https://testnet.mirrornode.hedera.com/api/v1/topics/0.0.3001/messages?sequencenumber=gt:1': {
+        messages: [
+          {
+            consensus_timestamp: '100.2',
+            message: Buffer.from(JSON.stringify({ v: 1, outboxId: 2 })).toString('base64'),
+            sequence_number: 2,
+            topic_id: '0.0.3001',
+          },
+        ],
+        links: { next: null },
+      },
+      'https://testnet.mirrornode.hedera.com/api/v1/balances?account.id=0.0.1001': {
+        balances: [{ account: '0.0.1001', balance: 50_000_000, tokens: [] }],
+      },
+      'https://testnet.mirrornode.hedera.com/api/v1/balances?account.id=0.0.1002': {
+        balances: [{ account: '0.0.1002', balance: 500_000_000, tokens: [] }],
+      },
+    };
+
+    const client = new MirrorNodeClient('https://testnet.mirrornode.hedera.com', (input) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = responses[url];
+      if (!body) {
+        return Promise.resolve(new Response('Not found', { status: 404 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    });
+
+    const emptyBaseClient = new MirrorNodeClient('');
+    expect(emptyBaseClient.baseUrl).toBe('https://testnet.mirrornode.hedera.com');
+
+    const msgs = await client.fetchTopicMessages('0.0.3001', { limit: 1 });
+    expect(msgs).toHaveLength(2);
+    expect(msgs[1]?.json).toEqual({ v: 1, outboxId: 2 });
+
+    const triggered: string[] = [];
+    const alerts = await checkAgentBalances(
+      client,
+      [
+        { role: 'shop', accountId: '0.0.1001' },
+        { role: 'buyer', accountId: '0.0.1002' },
+      ],
+      100_000_000n,
+      (a) => triggered.push(a.role),
+    );
+    expect(alerts[0]?.isLow).toBe(true);
+    expect(alerts[1]?.isLow).toBe(false);
+    expect(triggered).toEqual(['shop']);
+  });
+});
+
+describe('treasury & HCS topic setup scripts (§4.7)', () => {
+  it('creates 2-of-3 treasury account on testnet, skips if set, and never prints keys', async () => {
+    const k1 = PrivateKey.generateECDSA().toStringDer();
+    const k2 = PrivateKey.generateECDSA().toStringDer();
+    const k3 = PrivateKey.generateECDSA().toStringDer();
+    const envPath = createTempEnv(
+      [
+        'HEDERA_NETWORK=testnet',
+        `TREASURY_KEY_1=${k1}`,
+        `TREASURY_KEY_2=${k2}`,
+        `TREASURY_KEY_3=${k3}`,
+        'TREASURY_ACCOUNT_ID=',
+        '',
+      ].join('\n'),
+    );
+
+    const logs: string[] = [];
+    const res1 = await provisionTreasuryAccountInEnvFile(envPath, {
+      createThresholdAccount: (pubKeys, threshold) => {
+        expect(pubKeys).toHaveLength(3);
+        expect(threshold).toBe(2);
+        return Promise.resolve('0.0.88888');
+      },
+      log: (l) => logs.push(l),
+    });
+    expect(res1).toEqual({ accountId: '0.0.88888', skipped: false });
+    expect(readFileSync(envPath, 'utf8')).toContain('TREASURY_ACCOUNT_ID=0.0.88888');
+    const joined = logs.join('\n');
+    expect(joined).not.toContain(k1);
+    expect(joined).not.toContain(k2);
+    expect(joined).not.toContain(k3);
+
+    const res2 = await provisionTreasuryAccountInEnvFile(envPath, {
+      createThresholdAccount: () => Promise.reject(new Error('should not be called')),
+      log: (l) => logs.push(l),
+    });
+    expect(res2).toEqual({ accountId: '0.0.88888', skipped: true });
+  });
+
+  it('creates 6 HCS topics with shared submit key and never prints submit key', async () => {
+    const submitKey = PrivateKey.generateECDSA().toStringDer();
+    const envPath = createTempEnv(
+      [
+        'HEDERA_NETWORK=testnet',
+        'HCS_TOPIC_SALES=0.0.7001',
+        'HCS_TOPIC_ORDERS=',
+        'HCS_TOPIC_FEES=',
+        'HCS_TOPIC_COSTS=',
+        'HCS_TOPIC_FORECAST_CALLS=',
+        'HCS_TOPIC_AGENT_DECISIONS=',
+        'HCS_SUBMIT_KEY=',
+        '',
+      ].join('\n'),
+    );
+
+    const logs: string[] = [];
+    let topicSeq = 7001;
+    const res = await provisionHcsTopicsInEnvFile(envPath, {
+      generateSubmitKeyDer: () => submitKey,
+      createTopic: () => {
+        topicSeq += 1;
+        return Promise.resolve(`0.0.${String(topicSeq)}`);
+      },
+      log: (l) => logs.push(l),
+    });
+
+    expect(res.generatedSubmitKey).toBe(true);
+    expect(res.skipped).toEqual(['sales']);
+    expect(res.created).toEqual(['orders', 'fees', 'costs', 'forecast-calls', 'agent-decisions']);
+    const written = readFileSync(envPath, 'utf8');
+    expect(written).toContain(`HCS_SUBMIT_KEY=${submitKey}`);
+    expect(written).toContain('HCS_TOPIC_AGENT_DECISIONS=0.0.7006');
+    expect(logs.join('\n')).not.toContain(submitKey);
+  });
+});
