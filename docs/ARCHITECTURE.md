@@ -284,12 +284,14 @@ Never put names, phone numbers, UPI IDs or addresses on a public ledger.
 
 - Parent name registered on Sepolia (name in `ENS_PARENT_NAME`). Each approved shop
   gets a subname, e.g. `<shop>.<parent name>`.
-- Records per shop (aligned with ENSIP-25, ENSIP-26, ENSIP-28, and ENSIP-31 where
-  applicable, verified in Phase 2):
-  - Hedera address record, using the coin type confirmed in `docs/VERIFIED.md`.
+- Records per shop (aligned with ENSIP-26, ENSIP-28, and ENSIP-31 where
+  applicable; ERC-8004 is out of scope for now, so ENSIP-25 records are optional
+  and added only if a registry entry exists later):
+  - Hedera address record, using the coin type confirmed in `docs/VERIFIED.md` (`3030`).
   - Text records: payment asset preference, fulfilment rate, completed handoffs,
     last updated, HCS topic and sequence number proving the history, plus any
-    verified ENSIP-25/26/28/31 agent identity/ownership/payment records.
+    verified ENSIP-26/28/31 agent identity/ownership/payment records (and optional
+    ENSIP-25 if a registry entry exists).
 - Records update from live data after confirmed sales, batched every
   `ENS_UPDATE_EVERY_N_SALES=5` confirmed sales or every
   `ENS_UPDATE_INTERVAL_MINUTES=60` minutes, whichever comes first (skipped if
@@ -333,10 +335,12 @@ outside agents register for an API key with a spend cap.
 A deterministic control loop, not a free-form LLM choice. The market agent
 (`MARKET_AGENT_ACCOUNT_ID`) is the earning/spending agent for the Hedera Most
 Profitable Agent prize track: it receives Rail B escrow fees and all x402 forecast
-payments, pays on-chain for escrow account creations (plus an external x402 data
-or inference input if one is verified in Phase 2), logs all revenue and costs to
-HCS, and sweeps profit above a configured working balance to the 2-of-3 treasury
-(`TREASURY_ACCOUNT_ID`).
+payments, supports a pluggable external x402 input purchase configured via
+`MARKET_X402_INPUT_URL` and `MARKET_X402_MAX_USDC_UNITS` (whose response must
+actually inform a controller decision, not merely be paid for), logs all revenue
+and costs (including network fees and escrow account creation, which are not
+counted as "inputs" in the README) to HCS, and sweeps profit above a configured
+working balance to the 2-of-3 treasury (`TREASURY_ACCOUNT_ID`).
 
 - Inputs: account balances, trailing 7-day revenue, inference and network costs,
   runway estimate.
@@ -398,8 +402,9 @@ reflect conservative prototype settings (not regulatory advice):
    demo.
 10. **Environment config:** All variable names in `.env.example` (empty values
     only) follow these unit-explicit names plus `DATABASE_READ_URL`, `PORT`,
-    `VITE_API_URL`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet
-    photos are stored in Postgres.)
+    `VITE_API_URL`, `MARKET_X402_INPUT_URL`, `MARKET_X402_MAX_USDC_UNITS`,
+    `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet photos are
+    stored in Postgres.)
 
 ## 5. Core data model
 

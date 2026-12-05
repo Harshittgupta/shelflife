@@ -117,8 +117,8 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
 - **Answer:**
   - **Facilitator:** Blocky402 operates an open-access, free testnet facilitator at `https://api.testnet.blocky402.com` (`GET /supported`, `POST /verify`, `POST /settle`). Querying `/supported` live confirms `x402Version: 2`, `scheme: "exact"`, `network: "hedera:testnet"`, `feePayer: "0.0.7162784"`, and `assetTransferMethods: ["cryptoTransfer", "transferExecutor"]`.
   - **Supported assets & SDK:** `@x402/hedera` (`ExactHederaScheme`, `createClientHederaSigner`) together with `@x402/fetch` and `@x402/core/client` support `hedera:testnet` payments in HBAR (`0.0.0`, in tinybars) and HTS fungible tokens such as testnet USDC (`0.0.429274`, 6 decimals). Direct Mirror Node verification remains the fallback if the hosted facilitator is unreachable.
-  - **External x402 service for market agent input:** **UNRESOLVED** — Official Hedera and Blocky402 docs show PoC/example repos (`hedera-dev/x402-inference-pay-per-request-poc`) but do not list a persistent, third-party public Hedera testnet x402 endpoint owned by an outside counterparty.
-  - **Owner for UNRESOLVED item:** Team / human participant (check ETHGlobal Discord or partner booths during the event for another team's live x402 endpoint on `hedera:testnet`; if none is available, the market agent's verified on-chain input remains escrow account creation per `§4.12` / `§4.14`).
+  - **External x402 service for market agent input:** **UNRESOLVED (Owner: Project Lead)** — Official Hedera and Blocky402 docs show PoC/example repos (`hedera-dev/x402-inference-pay-per-request-poc`) but do not list a persistent, third-party public Hedera testnet x402 endpoint owned by an outside counterparty.
+  - **Resolution / Design Decision:** Owner is sourcing another team's endpoint via Discord. Until configured, the market agent treats an external x402 purchase as a pluggable input configured via environment variables (`MARKET_X402_INPUT_URL`, `MARKET_X402_MAX_USDC_UNITS`), and its response must actually be used in a controller decision (not just paid for). Network fees and escrow account creation remain logged to `costs` on HCS, and are not counted as "inputs" in the README.
 - **Source URLs:**
   - https://api.testnet.blocky402.com/supported
   - https://blocky402.com/
@@ -173,11 +173,11 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
   - **Subnames & Resolver ABI:** ENSv2 uses `PermissionedRegistry` (`ERC1155Singleton` + Enhanced Access Control) and dynamically deployed per-name/account `PermissionedResolver` proxies (or a shared resolver like `PublicResolverV2`). Native `PermissionedResolver` setters accept **DNS-encoded names (`bytes`)** (`setText(bytes,string,string)`, `setAddress(bytes,uint256,bytes)`) rather than `bytes32` namehash, and reads go through `UniversalResolver` / ENSIP-10 `resolve(bytes,bytes)`. `ensdomains/ens-cli` is marked an experimental preview (writes unsigned `{to, data, value}` calldata using `viem`), so ShelfLife uses `viem` directly against the Sepolia ENSv2 contracts.
   - **Hedera coin type (SLIP-0044 / ENSIP-9):** **`3030`** (`HBAR`, `Hedera HBAR`).
   - **ENSIP-25 / 26 / 28 / 31:**
-    - **ENSIP-25:** Text key `agent-registration[<erc7930-registry>][<agentId>]` set to `"1"` (or non-empty) verifying an on-chain AI agent registry entry. *(If ShelfLife uses an ERC-8004 registry on Sepolia/Hedera, the registry address must be confirmed before setting this key.)*
+    - **ENSIP-25:** Text key `agent-registration[<erc7930-registry>][<agentId>]` set to `"1"` (or non-empty) verifying an on-chain AI agent registry entry. *(ERC-8004 is out of scope for now; ENSIP-25 records are optional and added only if a registry entry exists later.)*
     - **ENSIP-26:** Text keys `agent-context` (agent description/metadata) and `agent-endpoint[<protocol>]` (e.g., `mcp`, `a2a`, URL value).
     - **ENSIP-28:** ENSIP-24 data record `account[<erc7930-chain-id>][<index>]` paired with an EIP-712 consent signature from the listed account.
     - **ENSIP-31:** ENSIP-24 data record `payment-preference` containing concatenated ERC-7930 interoperable asset/chain entries in preference order.
-  - **Human dependency:** Parent domain `ENS_PARENT_NAME` must be registered/migrated on Sepolia ENSv2 by a team member (`docs/HUMAN_TASKS.md` task 4), with subregistry/resolver setup confirmed.
+  - **Human dependency (Owner: Project Lead):** Parent domain `ENS_PARENT_NAME` will be registered on Sepolia ENSv2 (`docs/HUMAN_TASKS.md` task 4), with subregistry/resolver setup confirmed.
 - **Source URLs:**
   - https://docs.ens.domains/learn/deployments
   - https://github.com/ensdomains/contracts-v2/tree/main/contracts/deployments/sepolia
@@ -211,4 +211,4 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
 - **Source URLs:**
   - Web search summaries referencing NPCI UPI Linking Specification (primary NPCI PDF was not directly fetched in this session; see **UNRESOLVED / Action** below).
 - **Date checked:** 2026-12-05
-- **Confidence:** Medium (**UNRESOLVED** for primary NPCI PDF verification; **Owner:** Human team member to sanity-test a generated `upi://pay` QR/link on an Indian UPI app with a recruited shop VPA during `docs/HUMAN_TASKS.md` task 5 / Phase 9).
+- **Confidence:** Medium (**UNRESOLVED** for primary NPCI PDF verification; **Owner: Project Lead** — will verify a generated `upi://pay` QR/link on an Indian UPI app with the first recruited real shop per `docs/HUMAN_TASKS.md` task 5 / Phase 9).
