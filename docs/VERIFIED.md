@@ -228,4 +228,33 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
 
 - **Date checked:** 2026-12-05
 - **Topic `0.0.11748088` (`costs`):** Sequence numbers `1` and `2` are `hcs_relay_smoke_check` verification messages published during Phase 5 (`p07-hedera-hcs`) with **no monetary amounts**.
+
+---
+
+## 9. Live Hedera Testnet Escrow Verification Orders (HBAR Test Orders — Step 7, Part c)
+
+Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer `0.0.11747967` (`0.5 HBAR` = `50,000,000` tinybars per order). Each escrow account was created with a 2-of-3 threshold `KeyList` (`shop` `0.0.11747966`, `buyer` `0.0.11747967`, `arbiter` `0.0.11747971`), `maxAutomaticTokenAssociations = 0`, and explicit `TokenAssociateTransaction` for testnet USDC (`0.0.429274`) signed by `market` + `shop` + `arbiter`.
+
+### HBAR Test Order 1 (`Created -> Funded -> Claimed -> Confirmed -> Released`)
+
+- **Escrow Account:** [`0.0.11750040`](https://hashscan.io/testnet/account/0.0.11750040)
+- **Account Create:** `0.0.11747969@1796496048.894827520` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496048-894827520)
+- **USDC Association (`0.0.429274`):** `0.0.11747969@1796496063.296170355` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496063-296170355)
+- **Buyer Funding (`50,000,000` tinybars):** `0.0.11747967@1796496066.484559893` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747967-1796496066-484559893)
+- **Atomic Release (`49,000,000` tinybars to shop + `1,000,000` fee to market `0.0.11747969`):** `0.0.11747969@1796496086.232643609` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496086-232643609)
+- **Mirror Node Check:** `moneyIn = 50000000`, `moneyOut = 50000000`, `moneyHeld = 0` (`moneyIn === moneyOut + moneyHeld`, ending balance `0`).
+
+### HBAR Test Order 2 (`Created -> Funded -> Deadline Passes -> Expired -> Refunded`)
+
+- **Escrow Account:** [`0.0.11750047`](https://hashscan.io/testnet/account/0.0.11750047)
+- **Account Create:** `0.0.11747969@1796496097.528898140` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496097-528898140)
+- **USDC Association (`0.0.429274`):** `0.0.11747969@1796496103.441391913` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496103-441391913)
+- **Buyer Funding (`50,000,000` tinybars):** `0.0.11747967@1796496105.785781028` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747967-1796496105-785781028)
+- **Deadline Refund (`50,000,000` tinybars back to buyer `0.0.11747967`):** `0.0.11747969@1796496121.433517383` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496121-433517383)
+- **Mirror Node Check:** `moneyIn = 50000000`, `moneyOut = 50000000`, `moneyHeld = 0` (`moneyIn === moneyOut + moneyHeld`, ending balance `0`).
+
+### HCS System Check & Pending USDC Live Run Note
+
+- **HCS `system_check` (`0.0.11748083`, `seq 1`, excluded from revenue totals):** `0.0.11747969@1796496128.769949702` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496128-769949702)
+- **UNRESOLVED / Follow-up:** Because Circle's testnet faucet had not yet delivered `0.0.429274` USDC to buyer `0.0.11747967`, the live **USDC settlement path** (explicit USDC association + funded USDC release/refund) still requires one live execution (`pnpm hedera:escrow-verify`) once testnet USDC arrives on `0.0.11747967`.
 - **Exclusion rule:** Any HCS record with `type: "system_check"` or `event: "hcs_relay_smoke_check"` is strictly excluded from all revenue/cost totals, dashboard aggregates, treasury calculations, and README figures (`isCountedLedgerRecord` / `summarizeRevenueAndCosts` in `packages/hedera/src/records.ts`).

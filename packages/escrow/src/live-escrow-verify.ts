@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AccountId, Client, TransactionId, TransferTransaction } from '@hiero-ledger/sdk';
+import { AccountId, Client, Hbar, TransactionId, TransferTransaction } from '@hiero-ledger/sdk';
 import {
   DEFAULT_TESTNET_MIRROR_NODE_URL,
   HcsPublisher,
@@ -189,37 +189,51 @@ async function pollUntilFundedOnMirror(
   );
 }
 
-async function summarizeEscrowUsdcFlow(
+async function summarizeEscrowFlow(
   mirrorNode: MirrorNodeClient,
   escrowAccountId: string,
+  asset: 'USDC' | 'HBAR',
   expectedTxCountAtEnd: number,
 ): Promise<{
   moneyIn: bigint;
   moneyOut: bigint;
   moneyHeld: bigint;
 }> {
-  for (let i = 0; i < 15; i += 1) {
+  for (let i = 0; i < 20; i += 1) {
     const txs = await mirrorNode.fetchAccountTransactions(escrowAccountId, { order: 'desc' });
     const bal = await mirrorNode.fetchAccountBalance(escrowAccountId);
-    const tokenEntry = bal?.tokens.find((t) => t.token_id === TESTNET_USDC_TOKEN_ID);
-    const moneyHeld = BigInt(tokenEntry?.balance ?? 0);
+    const moneyHeld =
+      asset === 'USDC'
+        ? BigInt(bal?.tokens.find((t) => t.token_id === TESTNET_USDC_TOKEN_ID)?.balance ?? 0)
+        : BigInt(bal?.balance ?? 0);
 
     let moneyIn = 0n;
     let moneyOut = 0n;
-    let usdcTxSeen = 0;
+    let assetTxSeen = 0;
     for (const tx of txs) {
       if (tx.result !== 'SUCCESS') continue;
-      for (const tt of tx.token_transfers ?? []) {
-        if (tt.token_id !== TESTNET_USDC_TOKEN_ID || tt.account !== escrowAccountId) continue;
-        usdcTxSeen += 1;
-        const amt = BigInt(tt.amount);
-        if (amt > 0n) moneyIn += amt;
-        if (amt < 0n) moneyOut += -amt;
+      if (asset === 'USDC') {
+        for (const tt of tx.token_transfers ?? []) {
+          if (tt.token_id !== TESTNET_USDC_TOKEN_ID || tt.account !== escrowAccountId) continue;
+          assetTxSeen += 1;
+          const amt = BigInt(tt.amount);
+          if (amt > 0n) moneyIn += amt;
+          if (amt < 0n) moneyOut += -amt;
+        }
+      } else {
+        if (tx.name !== 'CRYPTOTRANSFER') continue;
+        for (const ht of tx.transfers ?? []) {
+          if (ht.account !== escrowAccountId || ht.amount === 0) continue;
+          assetTxSeen += 1;
+          const amt = BigInt(ht.amount);
+          if (amt > 0n) moneyIn += amt;
+          if (amt < 0n) moneyOut += -amt;
+        }
       }
     }
 
     if (
-      usdcTxSeen >= expectedTxCountAtEnd &&
+      assetTxSeen >= expectedTxCountAtEnd &&
       moneyHeld === 0n &&
       moneyIn === moneyOut + moneyHeld
     ) {
@@ -230,8 +244,33 @@ async function summarizeEscrowUsdcFlow(
   throw new Error(`Mirror Node balance reconciliation did not converge for ${escrowAccountId}`);
 }
 
+export function resolveVerifyAssetOption(
+  argv: readonly string[] = process.argv.slice(2),
+  env: Record<string, string | undefined> = process.env,
+): 'USDC' | 'HBAR' {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]?.trim();
+    if (!arg) continue;
+    if (arg.startsWith('--asset=')) {
+      const val = arg.slice('--asset='.length).trim().toUpperCase();
+      if (val === 'USDC' || val === 'HBAR') return val;
+      throw new Error(`Unsupported --asset "${val}" (expected USDC or HBAR)`);
+    }
+    if (arg === '--asset') {
+      const val = (argv[i + 1] ?? '').trim().toUpperCase();
+      if (val === 'USDC' || val === 'HBAR') return val;
+      throw new Error(`Unsupported --asset "${val}" (expected USDC or HBAR)`);
+    }
+  }
+  const fromEnv = env['ESCROW_VERIFY_ASSET']?.trim().toUpperCase();
+  if (fromEnv === 'HBAR') return 'HBAR';
+  if (!fromEnv || fromEnv === 'USDC') return 'USDC';
+  throw new Error(`Unsupported ESCROW_VERIFY_ASSET "${fromEnv}" (expected USDC or HBAR)`);
+}
+
 export async function runLiveEscrowTestnetVerification(
   envPath = resolve(process.cwd(), '.env'),
+  asset: 'USDC' | 'HBAR' = resolveVerifyAssetOption(),
 ): Promise<void> {
   const envMap = parseEnvContent(readFileSync(envPath, 'utf8'));
   const network = (envMap['HEDERA_NETWORK'] ?? '').trim();
@@ -255,21 +294,55 @@ export async function runLiveEscrowTestnetVerification(
 
   const mirrorNode = new MirrorNodeClient(mirrorUrl);
   const buyerBal = await mirrorNode.fetchAccountBalance(buyerAccountId);
-  const buyerUsdc = BigInt(
-    buyerBal?.tokens.find((t) => t.token_id === TESTNET_USDC_TOKEN_ID)?.balance ?? 0,
-  );
-  const orderAmount = 50_000n; // 0.050000 USDC per test order (2 orders = 0.100000 USDC total)
+  const orderAmount = asset === 'USDC' ? 50_000n : 50_000_000n; // 0.05 USDC or 0.5 HBAR
   const requiredTotal = orderAmount * 2n;
 
-  if (buyerUsdc < requiredTotal) {
-    throw new Error(
-      `Buyer ${buyerAccountId} has ${buyerUsdc.toString()} USDC base units (${TESTNET_USDC_TOKEN_ID}); need at least ${requiredTotal.toString()} (0.10 USDC). Drip testnet USDC via https://faucet.circle.com to ${buyerAccountId} first.`,
+  if (asset === 'USDC') {
+    const buyerUsdc = BigInt(
+      buyerBal?.tokens.find((t) => t.token_id === TESTNET_USDC_TOKEN_ID)?.balance ?? 0,
     );
+    if (buyerUsdc < requiredTotal) {
+      throw new Error(
+        `Buyer ${buyerAccountId} has ${buyerUsdc.toString()} USDC base units (${TESTNET_USDC_TOKEN_ID}); need at least ${requiredTotal.toString()} (0.10 USDC). Drip testnet USDC via https://faucet.circle.com to ${buyerAccountId} first, or run with --asset=HBAR.`,
+      );
+    }
+  } else {
+    const buyerTinybars = BigInt(buyerBal?.balance ?? 0);
+    if (buyerTinybars < requiredTotal + 50_000_000n) {
+      throw new Error(
+        `Buyer ${buyerAccountId} has ${buyerTinybars.toString()} tinybars; need at least ${(requiredTotal + 50_000_000n).toString()} tinybars for two 0.5 HBAR test orders + fees.`,
+      );
+    }
   }
 
   const signer = createHederaSignerFromEnv(envMap);
   const client = Client.forTestnet();
   client.setOperator(AccountId.fromString(marketAccountId), parseHederaPrivateKey(marketKey));
+
+  // Ensure market agent has enough HBAR to pay 2x (AccountCreate + TokenAssociate) fees + settlement
+  const marketBal = await mirrorNode.fetchAccountBalance(marketAccountId);
+  const marketTinybars = BigInt(marketBal?.balance ?? 0);
+  const minMarketTinybars = 800_000_000n; // 8 HBAR covers 2x (~2.65 HBAR) + headroom
+  if (marketTinybars < minMarketTinybars) {
+    const opId = (envMap['HEDERA_OPERATOR_ACCOUNT_ID'] ?? '').trim();
+    const opKey = (envMap['HEDERA_OPERATOR_PRIVATE_KEY'] ?? '').trim();
+    if (!opId || !opKey) {
+      throw new Error(
+        `Market ${marketAccountId} has ${marketTinybars.toString()} tinybars (< 8 HBAR) and HEDERA_OPERATOR_* is not set to top it up`,
+      );
+    }
+    const opClient = Client.forTestnet();
+    opClient.setOperator(AccountId.fromString(opId), parseHederaPrivateKey(opKey));
+    try {
+      const topUpTx = await new TransferTransaction()
+        .addHbarTransfer(opId, new Hbar(-15))
+        .addHbarTransfer(marketAccountId, new Hbar(15))
+        .execute(opClient);
+      await topUpTx.getReceipt(opClient);
+    } finally {
+      opClient.close();
+    }
+  }
 
   const store = new EphemeralVerificationStore();
   const coordinator = new HederaEscrowCoordinator({
@@ -282,23 +355,34 @@ export async function runLiveEscrowTestnetVerification(
 
   async function fundFromBuyer(escrowAccountId: string, orderId: string, amount: bigint) {
     signer.allowDestination(escrowAccountId);
-    const tx = new TransferTransaction()
-      .addTokenTransfer(TESTNET_USDC_TOKEN_ID, buyerAccountId, -amount)
-      .addTokenTransfer(TESTNET_USDC_TOKEN_ID, escrowAccountId, amount)
-      .setTransactionId(TransactionId.generate(AccountId.fromString(buyerAccountId)))
-      .freezeWith(client);
+    const tx = new TransferTransaction();
+    if (asset === 'USDC') {
+      tx.addTokenTransfer(TESTNET_USDC_TOKEN_ID, buyerAccountId, -amount).addTokenTransfer(
+        TESTNET_USDC_TOKEN_ID,
+        escrowAccountId,
+        amount,
+      );
+    } else {
+      tx.addHbarTransfer(buyerAccountId, Hbar.fromTinybars((-amount).toString())).addHbarTransfer(
+        escrowAccountId,
+        Hbar.fromTinybars(amount.toString()),
+      );
+    }
+    tx.setTransactionId(TransactionId.generate(AccountId.fromString(buyerAccountId))).freezeWith(
+      client,
+    );
 
     const signed = await signer.authorizeAndSignTransaction(
       {
         requestingService: 'live-escrow-verify',
         reason: `fund_test_order:${orderId}`,
         role: 'buyer',
-        txType: 'token_transfer',
+        txType: asset === 'USDC' ? 'token_transfer' : 'crypto_transfer',
         destination: escrowAccountId,
-        asset: 'USDC',
-        tokenId: TESTNET_USDC_TOKEN_ID,
+        asset,
+        tokenId: asset === 'USDC' ? TESTNET_USDC_TOKEN_ID : undefined,
         amountBaseUnits: amount,
-        inrPerUsd: '85.000000',
+        inrPerUsd: asset === 'USDC' ? '85.000000' : undefined,
         orderId,
         isEscrowOperation: true,
       },
@@ -310,12 +394,12 @@ export async function runLiveEscrowTestnetVerification(
   }
 
   try {
-    // Order 1: Created -> Funded -> Claimed -> Confirmed -> Released (feeBps = 200 -> 1000 units fee)
+    // Order 1: Created -> Funded -> Claimed -> Confirmed -> Released (feeBps = 200)
     const ord1Id = `testnet-verify-release-${String(Date.now())}`;
     store.seedOrder(ord1Id, Date.now() + 600_000, '85.000000');
     const c1 = await coordinator.createOrderEscrowAccount({
       orderId: ord1Id,
-      asset: 'USDC',
+      asset,
       amountBaseUnits: orderAmount,
       idempotencyKey: `k-${ord1Id}-create`,
       inrPerUsd: '85.000000',
@@ -332,7 +416,7 @@ export async function runLiveEscrowTestnetVerification(
       feeBps: 200,
       idempotencyKey: `k-${ord1Id}-release`,
     });
-    const recon1 = await summarizeEscrowUsdcFlow(mirrorNode, c1.escrow.hederaAccount, 2);
+    const recon1 = await summarizeEscrowFlow(mirrorNode, c1.escrow.hederaAccount, asset, 2);
 
     // Order 2: Created -> Funded -> short deadline passes -> Expired -> Refunded
     const ord2Id = `testnet-verify-refund-${String(Date.now())}`;
@@ -340,7 +424,7 @@ export async function runLiveEscrowTestnetVerification(
     store.seedOrder(ord2Id, shortDeadlineMs, '85.000000');
     const c2 = await coordinator.createOrderEscrowAccount({
       orderId: ord2Id,
-      asset: 'USDC',
+      asset,
       amountBaseUnits: orderAmount,
       idempotencyKey: `k-${ord2Id}-create`,
       inrPerUsd: '85.000000',
@@ -361,7 +445,7 @@ export async function runLiveEscrowTestnetVerification(
       idempotencyKey: `k-${ord2Id}-refund`,
       nowMs: Date.now(),
     });
-    const recon2 = await summarizeEscrowUsdcFlow(mirrorNode, c2.escrow.hederaAccount, 2);
+    const recon2 = await summarizeEscrowFlow(mirrorNode, c2.escrow.hederaAccount, asset, 2);
 
     let hcsCheck: { topicId: string; sequenceNumber: number; transactionId: string } | null = null;
     if (ordersTopicId && !signer.isEscrowPaused()) {
@@ -377,6 +461,7 @@ export async function runLiveEscrowTestnetVerification(
           v: 1,
           type: 'system_check',
           event: 'escrow_testnet_verification',
+          asset,
           releaseEscrowAccount: c1.escrow.hederaAccount,
           refundEscrowAccount: c2.escrow.hederaAccount,
           ts: new Date().toISOString(),
@@ -390,6 +475,8 @@ export async function runLiveEscrowTestnetVerification(
     }
 
     const summary = {
+      asset,
+      orderAmountBaseUnits: orderAmount.toString(),
       order1Release: {
         escrowAccount: c1.escrow.hederaAccount,
         escrowAccountHashScan: hashscanAccountUrl(c1.escrow.hederaAccount),
@@ -401,8 +488,8 @@ export async function runLiveEscrowTestnetVerification(
         fundHashScan: hashscanTxUrl(fund1TxId),
         releaseTxId: rel1.txId,
         releaseHashScan: hashscanTxUrl(rel1.txId),
-        shopAmountUsdcUnits: rel1.shopAmount.toString(),
-        feeAmountUsdcUnits: rel1.feeAmount.toString(),
+        shopAmountBaseUnits: rel1.shopAmount.toString(),
+        feeAmountBaseUnits: rel1.feeAmount.toString(),
         mirrorCheck: {
           moneyIn: recon1.moneyIn.toString(),
           moneyOut: recon1.moneyOut.toString(),
