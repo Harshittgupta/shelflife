@@ -21,6 +21,14 @@ export const ALLOWED_TX_TYPES: ReadonlySet<AllowedTxType> = new Set([
   'treasury_sweep',
 ]);
 
+export const TESTNET_USDC_TOKEN_ID = '0.0.429274';
+
+export const ALLOWED_ASSETS: ReadonlySet<'HBAR' | 'USDC' | 'HCS'> = new Set([
+  'HBAR',
+  'USDC',
+  'HCS',
+]);
+
 export interface SignRequest {
   requestingService: string;
   reason: string;
@@ -28,8 +36,18 @@ export interface SignRequest {
   txType: string;
   destination: string;
   asset?: 'HBAR' | 'USDC' | 'HCS' | undefined;
+  /** Optional HTS token ID; must be on the signer's asset whitelist when provided. */
+  tokenId?: string | undefined;
   /** Amount in tinybars (for HBAR) or base units (for USDC). */
   amountBaseUnits?: bigint | number | undefined;
+  /** Optional order total in paise checked against PER_ORDER_MAX_PAISE. */
+  orderAmountPaise?: number | undefined;
+  /** Optional order identifier used to enforce Disputed arbiter freeze. */
+  orderId?: string | undefined;
+  /** Optional escrow state reported by the caller. */
+  escrowState?: string | undefined;
+  /** Must be true only when settling an explicit Disputed resolution. */
+  isDisputeResolution?: boolean | undefined;
   feeBps?: number | undefined;
   isEscrowOperation?: boolean | undefined;
 }
@@ -53,11 +71,16 @@ export interface SignerConfig {
     Record<Exclude<SignerRole, 'hcs_submit'>, { accountId: string; privateKey: string } | undefined>
   >;
   treasuryAccountId?: string | undefined;
+  usdcTokenId?: string | undefined;
+  extraAllowedTokenIds?: readonly string[] | undefined;
   hcsSubmitKey?: string | undefined;
   hcsTopicIds?: readonly string[] | undefined;
   extraAllowedDestinations?: readonly string[] | undefined;
   perTxMaxTinybars: bigint;
   perTxMaxUsdcUnits: bigint;
+  perOrderMaxPaise?: number | undefined;
+  perOrderMaxTinybars?: bigint | undefined;
+  perOrderMaxUsdcUnits?: bigint | undefined;
   maxFeeBps: number;
   escrowPaused: boolean;
   onAuditLog?: ((entry: SignerAuditEntry) => void) | undefined;
@@ -78,16 +101,31 @@ export class HederaSigner {
   private readonly keys = new Map<SignerRole, PrivateKey>();
   private readonly accountIds = new Map<Exclude<SignerRole, 'hcs_submit'>, string>();
   private readonly allowedDestinations = new Set<string>();
+  private readonly usdcTokenId: string;
+  private readonly allowedTokenIds = new Set<string>();
+  private readonly disputedOrders = new Set<string>();
   private readonly perTxMaxTinybars: bigint;
   private readonly perTxMaxUsdcUnits: bigint;
+  private readonly perOrderMaxPaise?: number | undefined;
+  private readonly perOrderMaxTinybars: bigint;
+  private readonly perOrderMaxUsdcUnits: bigint;
   private readonly maxFeeBps: number;
   private escrowPaused: boolean;
   private readonly onAuditLog?: ((entry: SignerAuditEntry) => void) | undefined;
   private readonly auditLogs: SignerAuditEntry[] = [];
 
   constructor(config: SignerConfig) {
+    this.usdcTokenId = config.usdcTokenId?.trim() || TESTNET_USDC_TOKEN_ID;
+    this.allowedTokenIds.add(this.usdcTokenId);
+    for (const tokenId of config.extraAllowedTokenIds ?? []) {
+      const trimmed = tokenId.trim();
+      if (trimmed) this.allowedTokenIds.add(trimmed);
+    }
     this.perTxMaxTinybars = config.perTxMaxTinybars;
     this.perTxMaxUsdcUnits = config.perTxMaxUsdcUnits;
+    this.perOrderMaxPaise = config.perOrderMaxPaise;
+    this.perOrderMaxTinybars = config.perOrderMaxTinybars ?? config.perTxMaxTinybars;
+    this.perOrderMaxUsdcUnits = config.perOrderMaxUsdcUnits ?? config.perTxMaxUsdcUnits;
     this.maxFeeBps = config.maxFeeBps;
     this.escrowPaused = config.escrowPaused;
     this.onAuditLog = config.onAuditLog;
@@ -121,6 +159,25 @@ export class HederaSigner {
     if (trimmed) {
       this.allowedDestinations.add(trimmed);
     }
+  }
+
+  getUsdcTokenId(): string {
+    return this.usdcTokenId;
+  }
+
+  /** Lock or unlock arbiter signatures for a Disputed order (§4.6). */
+  setOrderDisputed(orderId: string, disputed: boolean): void {
+    const trimmed = orderId.trim();
+    if (!trimmed) return;
+    if (disputed) {
+      this.disputedOrders.add(trimmed);
+    } else {
+      this.disputedOrders.delete(trimmed);
+    }
+  }
+
+  isOrderDisputed(orderId: string): boolean {
+    return this.disputedOrders.has(orderId.trim());
   }
 
   /** Update ESCROW_PAUSED flag (off-chain signer guard, §4.6). */
@@ -190,6 +247,24 @@ export class HederaSigner {
       reject(`Destination "${req.destination}" is not on signer allow-list`);
     }
 
+    if (req.asset !== undefined && !ALLOWED_ASSETS.has(req.asset)) {
+      reject(`Asset "${req.asset}" is not on signer asset whitelist`);
+    }
+
+    if (req.tokenId !== undefined) {
+      if (!this.allowedTokenIds.has(req.tokenId)) {
+        reject(`Token "${req.tokenId}" is not on signer asset whitelist`);
+      }
+      if (req.asset === 'HBAR' || req.asset === 'HCS') {
+        reject(`tokenId "${req.tokenId}" cannot be combined with asset "${req.asset}"`);
+      }
+      if (req.asset === 'USDC' && req.tokenId !== this.usdcTokenId) {
+        reject(
+          `Token "${req.tokenId}" does not match whitelisted USDC token "${this.usdcTokenId}"`,
+        );
+      }
+    }
+
     if (
       this.escrowPaused &&
       (req.role === 'arbiter' ||
@@ -200,9 +275,27 @@ export class HederaSigner {
       reject('Escrow signing refused because ESCROW_PAUSED=true');
     }
 
+    const orderDisputed =
+      req.escrowState === 'Disputed' ||
+      (req.orderId !== undefined && this.disputedOrders.has(req.orderId));
+    if (req.role === 'arbiter' && orderDisputed && req.isDisputeResolution !== true) {
+      reject('Arbiter signature refused while order is Disputed');
+    }
+
     if (req.feeBps !== undefined) {
       if (!Number.isSafeInteger(req.feeBps) || req.feeBps < 0 || req.feeBps > this.maxFeeBps) {
         reject(`feeBps ${String(req.feeBps)} exceeds MAX_FEE_BPS (${String(this.maxFeeBps)})`);
+      }
+    }
+
+    if (req.orderAmountPaise !== undefined) {
+      if (!Number.isSafeInteger(req.orderAmountPaise) || req.orderAmountPaise <= 0) {
+        reject('orderAmountPaise must be a positive safe integer');
+      }
+      if (this.perOrderMaxPaise !== undefined && req.orderAmountPaise > this.perOrderMaxPaise) {
+        reject(
+          `Order amount ${String(req.orderAmountPaise)} paise exceeds PER_ORDER_MAX_PAISE (${String(this.perOrderMaxPaise)})`,
+        );
       }
     }
 
@@ -211,15 +304,29 @@ export class HederaSigner {
       if (amount < 0n) {
         reject('Transaction amount cannot be negative');
       }
-      if (req.asset === 'USDC' && amount > this.perTxMaxUsdcUnits) {
-        reject(
-          `USDC amount ${amount.toString()} exceeds PER_TX_MAX_USDC_UNITS (${this.perTxMaxUsdcUnits.toString()})`,
-        );
+      if (req.asset === 'USDC') {
+        if (amount > this.perTxMaxUsdcUnits) {
+          reject(
+            `USDC amount ${amount.toString()} exceeds PER_TX_MAX_USDC_UNITS (${this.perTxMaxUsdcUnits.toString()})`,
+          );
+        }
+        if (amount > this.perOrderMaxUsdcUnits) {
+          reject(
+            `USDC amount ${amount.toString()} exceeds per-order USDC maximum (${this.perOrderMaxUsdcUnits.toString()})`,
+          );
+        }
       }
-      if ((req.asset === 'HBAR' || req.asset === undefined) && amount > this.perTxMaxTinybars) {
-        reject(
-          `HBAR amount ${amount.toString()} tinybars exceeds PER_TX_MAX_TINYBARS (${this.perTxMaxTinybars.toString()})`,
-        );
+      if (req.asset === 'HBAR' || req.asset === undefined) {
+        if (amount > this.perTxMaxTinybars) {
+          reject(
+            `HBAR amount ${amount.toString()} tinybars exceeds PER_TX_MAX_TINYBARS (${this.perTxMaxTinybars.toString()})`,
+          );
+        }
+        if (amount > this.perOrderMaxTinybars) {
+          reject(
+            `HBAR amount ${amount.toString()} tinybars exceeds per-order HBAR maximum (${this.perOrderMaxTinybars.toString()})`,
+          );
+        }
       }
     }
 
@@ -279,6 +386,12 @@ export function createHederaSignerFromEnv(
     return accountId && privateKey ? { accountId, privateKey } : undefined;
   };
 
+  const rawPerOrderMaxPaise = env['PER_ORDER_MAX_PAISE']?.trim();
+  const perOrderMaxPaise =
+    rawPerOrderMaxPaise && Number.isSafeInteger(Number(rawPerOrderMaxPaise))
+      ? Number(rawPerOrderMaxPaise)
+      : undefined;
+
   return new HederaSigner({
     accounts: {
       shop: pair('SHOP_AGENT_ACCOUNT_ID', 'SHOP_AGENT_PRIVATE_KEY'),
@@ -288,10 +401,18 @@ export function createHederaSignerFromEnv(
       arbiter: pair('ARBITER_ACCOUNT_ID', 'ARBITER_PRIVATE_KEY'),
     },
     treasuryAccountId: env['TREASURY_ACCOUNT_ID']?.trim(),
+    usdcTokenId: env['USDC_TOKEN_ID']?.trim() || TESTNET_USDC_TOKEN_ID,
     hcsSubmitKey: env['HCS_SUBMIT_KEY']?.trim(),
     hcsTopicIds: topicIds,
     perTxMaxTinybars: BigInt(env['PER_TX_MAX_TINYBARS']?.trim() || '1000000000'),
     perTxMaxUsdcUnits: BigInt(env['PER_TX_MAX_USDC_UNITS']?.trim() || '50000000'),
+    perOrderMaxPaise,
+    perOrderMaxTinybars: env['PER_ORDER_MAX_TINYBARS']?.trim()
+      ? BigInt(env['PER_ORDER_MAX_TINYBARS'].trim())
+      : undefined,
+    perOrderMaxUsdcUnits: env['PER_ORDER_MAX_USDC_UNITS']?.trim()
+      ? BigInt(env['PER_ORDER_MAX_USDC_UNITS'].trim())
+      : undefined,
     maxFeeBps: Number(env['MAX_FEE_BPS']?.trim() || '500'),
     escrowPaused: env['ESCROW_PAUSED']?.trim().toLowerCase() === 'true',
     onAuditLog,

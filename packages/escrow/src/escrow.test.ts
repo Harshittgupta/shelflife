@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
@@ -110,11 +110,14 @@ describe.skipIf(!TEST_DATABASE_URL)(
       });
 
       const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-      const upSql = readFileSync(
-        resolve(repoRoot, 'apps/api/src/db/migrations/0001_initial.up.sql'),
-        'utf8',
-      );
-      await pool.query(upSql);
+      const migrationsDir = resolve(repoRoot, 'apps/api/src/db/migrations');
+      const migrationFiles = readdirSync(migrationsDir)
+        .filter((f) => f.endsWith('.up.sql'))
+        .sort();
+      for (const file of migrationFiles) {
+        const upSql = readFileSync(resolve(migrationsDir, file), 'utf8');
+        await pool.query(upSql);
+      }
 
       const shopRes = await pool.query<{ id: string }>(
         `INSERT INTO shops (ens_label, upi_vpa, fssai_licence, status, approved_by, approved_at)
@@ -321,10 +324,11 @@ describe.skipIf(!TEST_DATABASE_URL)(
       const resolved = await service.resolveDispute({
         escrowId: created.escrow.id,
         idempotencyKey: `k-resolve-${orderId}`,
-        resolution: 'resolved_refund',
+        outcome: 'refunded_to_buyer',
         resolvedBy: 'arbiter-lead',
       });
       expect(resolved.escrow.state).toBe('Resolved');
+      expect(resolved.escrow.resolutionOutcome).toBe('refunded_to_buyer');
     });
 
     it('allows refund only after the order deadline via Expired -> Refunded', async () => {

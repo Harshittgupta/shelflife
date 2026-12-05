@@ -42,7 +42,11 @@ afterEach(() => {
   }
 });
 
-function buildTestSigner(overrides?: { escrowPaused?: boolean; maxFeeBps?: number }) {
+function buildTestSigner(overrides?: {
+  escrowPaused?: boolean;
+  maxFeeBps?: number;
+  perOrderMaxPaise?: number;
+}) {
   const logs: SignerAuditEntry[] = [];
   const shopKey = PrivateKey.generateECDSA().toStringDer();
   const buyerKey = PrivateKey.generateECDSA().toStringDer();
@@ -62,6 +66,7 @@ function buildTestSigner(overrides?: { escrowPaused?: boolean; maxFeeBps?: numbe
     hcsTopicIds: ['0.0.3001'],
     perTxMaxTinybars: 100_000_000n, // 1 HBAR
     perTxMaxUsdcUnits: 10_000_000n, // 10 USDC
+    perOrderMaxPaise: overrides?.perOrderMaxPaise ?? 50_000,
     maxFeeBps: overrides?.maxFeeBps ?? 500,
     escrowPaused: overrides?.escrowPaused ?? false,
     onAuditLog: (entry) => logs.push(entry),
@@ -187,6 +192,64 @@ describe('HederaSigner guardrails (§4.4 layer 2, §4.7)', () => {
         asset: 'HCS',
       }),
     ).not.toThrow();
+  });
+
+  it('rejects unwhitelisted assets/tokens, per-order max breaches, and arbiter signatures while Disputed', () => {
+    const { signer } = buildTestSigner({ perOrderMaxPaise: 25_000 });
+
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'unsupported asset',
+        role: 'buyer',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'ETH' as unknown as 'USDC',
+        amountBaseUnits: 100_000n,
+      }),
+    ).toThrow(/asset whitelist/i);
+
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'wrong token ID',
+        role: 'buyer',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'USDC',
+        tokenId: '0.0.999999',
+        amountBaseUnits: 100_000n,
+      }),
+    ).toThrow(/asset whitelist|whitelisted USDC/i);
+
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'order too large',
+        role: 'shop',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'USDC',
+        tokenId: '0.0.429274',
+        amountBaseUnits: 500_000n,
+        orderAmountPaise: 25_001,
+      }),
+    ).toThrow(/PER_ORDER_MAX_PAISE/);
+
+    signer.setOrderDisputed('ord-disputed-1', true);
+    expect(() =>
+      signer.authorize({
+        requestingService: 'escrow-service',
+        reason: 'normal release blocked while disputed',
+        role: 'arbiter',
+        txType: 'token_transfer',
+        destination: '0.0.1001',
+        asset: 'USDC',
+        tokenId: '0.0.429274',
+        amountBaseUnits: 500_000n,
+        orderId: 'ord-disputed-1',
+      }),
+    ).toThrow(/Disputed/);
   });
 });
 

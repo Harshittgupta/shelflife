@@ -181,9 +181,9 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     // Re-running migrateUp is a no-op
     expect(await migrateUp(pools.writePool)).toEqual([]);
 
-    // Down removes all 16 tables
-    const reverted = await migrateDown(pools.writePool, 1);
-    expect(reverted).toEqual(['0001_initial']);
+    // Down reverts both 0002 and 0001 and removes all 16 tables
+    const reverted = await migrateDown(pools.writePool, 2);
+    expect(reverted).toEqual(['0002_escrow_resolution_outcome', '0001_initial']);
 
     const downTables = await pools.readPool.query<{ tablename: string }>(
       "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
@@ -194,7 +194,10 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     }
 
     // Re-apply up for remaining tests
-    expect(await migrateUp(pools.writePool)).toEqual(['0001_initial']);
+    expect(await migrateUp(pools.writePool)).toEqual([
+      '0001_initial',
+      '0002_escrow_resolution_outcome',
+    ]);
   });
 
   it('aborts outbox event atomically when business transaction fails (no orphan events)', async () => {

@@ -14,6 +14,9 @@ export type EscrowState = (typeof ESCROW_STATES)[number];
 
 export type EscrowAsset = 'USDC' | 'HBAR';
 
+export const ESCROW_RESOLUTION_OUTCOMES = ['released_to_shop', 'refunded_to_buyer'] as const;
+export type EscrowResolutionOutcome = (typeof ESCROW_RESOLUTION_OUTCOMES)[number];
+
 /**
  * Exact §4.6 & §4.14 escrow state transition table (matches SQL trigger `enforce_escrow_state_transition`):
  * - `Created -> Funded | Expired | Disputed`

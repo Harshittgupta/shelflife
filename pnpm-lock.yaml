@@ -245,6 +245,12 @@ importers:
 
   packages/escrow:
     dependencies:
+      '@hiero-ledger/sdk':
+        specifier: ^2.91.0
+        version: 2.91.0
+      '@shelflife/hedera':
+        specifier: workspace:*
+        version: link:../hedera
       pg:
         specifier: ^8.23.1
         version: 8.23.1

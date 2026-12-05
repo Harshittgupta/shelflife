@@ -11,6 +11,8 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@hiero-ledger/sdk": "^2.91.0",
+    "@shelflife/hedera": "workspace:*",
     "pg": "^8.23.1"
   },
   "devDependencies": {
