@@ -1,0 +1,37 @@
+# ShelfLife Traceability Matrix
+
+Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code location, verification test, and current status.
+
+| Spec section | Code location | Test | Status |
+|---|---|---|---|
+| §0 Hackathon scope | `docs/ARCHITECTURE.md`, `docs/VERIFIED.md`, `README.md` | Manual verification against event rules | In Progress |
+| §1 Design principles | Workspace-wide (`apps/api`, `packages/*`) | Policy, signer, and safety test suites | Planned |
+| §2 What "real" means here | `apps/api`, `apps/web`, `README.md` | Audit check for zero mock/seed data in prod | Planned |
+| §3 System overview | `apps/api`, `apps/web`, `packages/*` | API gateway + module integration smoke test | Planned |
+| §4.1 Inventory capture | `apps/api`, `apps/web` | Packet scan & manual fallback validation tests | Planned |
+| §4.2 Core backend (Postgres, outbox, idempotency) | `apps/api` | Postgres transaction, outbox & idempotency tests | Planned |
+| §4.3 Agent runtime | `packages/agents` | Tool allow-list & `agent_decisions` logging tests | Planned |
+| §4.4 Policy engine and guardrails | `packages/policy` | Vitest + `fast-check` policy guardrail tests | Planned |
+| §4.5 Pricing engine | `packages/pricing` | Vitest + `fast-check` monotonicity & floor tests | Planned |
+| §4.6 Money: Rail A (UPI direct) | `apps/api`, `apps/web` | UPI URI, reservation window & handoff tests | Planned |
+| §4.6 Money: Rail B (Hedera escrow) | `packages/escrow`, `packages/hedera` | Escrow state machine & Hedera testnet tests | Planned |
+| §4.7 Hedera layer & signer module | `packages/hedera` | Signer allow-list/caps tests & HCS Mirror tests | Planned |
+| §4.8 Forecast service behind x402 | `apps/api`, `packages/agents`, `packages/hedera` | HTTP 402 handshake & Mirror Node verify tests | Planned |
+| §4.9 ENS identity (ENSv2 on Sepolia) | `packages/ens` | Sepolia ENSv2 subname & record update tests | Planned |
+| §4.10 Shop onboarding (light) | `apps/api`, `apps/web` | Shop approval gate & outside-agent key cap tests | Planned |
+| §4.11 Handoff verification | `apps/api`, `apps/web` | Hash verification, timeout & dispute lock tests | Planned |
+| §4.12 Market agent treasury controller | `packages/agents`, `packages/policy` | Deterministic action order & fee band tests | Planned |
+| §4.13 Shop-to-shop trades (optional) | `apps/api`, `packages/escrow`, `packages/policy` | Opt-in, dual-bound & escrow settlement tests | Planned |
+| §5 Core data model | `apps/api` (migrations & queries) | Postgres schema migration & constraint tests | Planned |
+| §6 Key flows | `apps/api`, `packages/*` | End-to-end flow integration tests | Planned |
+| §7 Security | `.githooks/pre-commit`, `apps/api`, `packages/hedera`, `packages/policy` | Prompt-injection, replay, rate-limit & hook tests | In Progress |
+| §8 Compliance and food safety | `packages/policy`, `packages/hedera`, `packages/ens` | Cold-chain, `use_by` margin & zero-PII tests | Planned |
+| §9 Reliability, observability and reconciliation | `apps/api`, `apps/web` | Correlation IDs, alerts & reconciliation diff tests | Planned |
+| §10 Stack & CI | `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.github/workflows/ci.yml` | CI lint, type-check & Vitest run with Postgres | In Progress |
+| §11 Build plan | `docs/TASKS.md`, `.agent/workflows/*` | Phase gate checklist completion | In Progress |
+| §12 Verify before building | `docs/VERIFIED.md` | Official doc URLs recorded for all §12 items | Planned |
+| §13 Changes from production plan | `docs/ARCHITECTURE.md`, `README.md` | Audit against §13 exclusions | Planned |
+| §14 Limitations and roadmap | `README.md` | README audit against §14 checklist | Planned |
+| §15 Build prompts | `.agent/workflows/*` | Sequential gate tags (`gate-1` .. `gate-15`) | In Progress |
+| §16 Submission requirements | `README.md`, `AI_ATTRIBUTION.md` | Pre-submission audit (`p14-audit`) | Planned |
+| §17 Git workflow | `.githooks/pre-commit`, git history | Commit format, hook path & clean tree checks | In Progress |
