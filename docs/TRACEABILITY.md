@@ -8,7 +8,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §1 Design principles | Workspace-wide (`apps/api`, `packages/*`) | Policy, signer, and safety test suites | Planned |
 | §2 What "real" means here | `apps/api`, `apps/web`, `README.md` | Audit check for zero mock/seed data in prod | Planned |
 | §3 System overview | `apps/api`, `apps/web`, `packages/*` | API gateway + module integration smoke test | Planned |
-| §4.1 Inventory capture | `apps/api`, `apps/web` | Packet scan & manual fallback validation tests | Planned |
+| §4.1 Inventory capture | `apps/api/src/inventory/service.ts`, `apps/api/src/server.ts`, `apps/web/src/` | `apps/api/src/inventory/inventory.test.ts`, `apps/web/src/capture-logic.test.ts` | Done (pending live shop batch gate) |
 | §4.2 Core backend (Postgres, outbox, idempotency) | `apps/api/src/db/` | `apps/api/src/db/db.test.ts` | Done |
 | §4.3 Agent runtime | `packages/agents` | Tool allow-list & `agent_decisions` logging tests | Planned |
 | §4.4 Policy engine and guardrails | `packages/policy/src/index.ts` | `packages/policy/src/index.test.ts` (Layer 1) | In Progress (Layer 1 Done) |

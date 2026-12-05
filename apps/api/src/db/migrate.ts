@@ -5,8 +5,10 @@ import type { Pool } from 'pg';
 
 const DEFAULT_MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 
-async function ensureMigrationsTable(pool: Pool): Promise<void> {
-  await pool.query(`
+const MIGRATION_LOCK_KEY = 73819204;
+
+async function ensureMigrationsTable(client: { query: Pool['query'] }): Promise<void> {
+  await client.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -25,68 +27,80 @@ export async function listMigrationVersions(
     .sort();
 }
 
-/** Apply all pending `.up.sql` migrations in ascending version order. */
+/** Apply all pending `.up.sql` migrations in ascending version order (advisory-locked). */
 export async function migrateUp(
   pool: Pool,
   migrationsDir = DEFAULT_MIGRATIONS_DIR,
 ): Promise<string[]> {
-  await ensureMigrationsTable(pool);
-  const versions = await listMigrationVersions(migrationsDir);
-  const appliedResult = await pool.query<{ version: string }>(
-    'SELECT version FROM schema_migrations',
-  );
-  const applied = new Set(appliedResult.rows.map((r) => r.version));
+  const lockClient = await pool.connect();
+  try {
+    await lockClient.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+    await ensureMigrationsTable(lockClient);
+    const versions = await listMigrationVersions(migrationsDir);
+    const appliedResult = await lockClient.query<{ version: string }>(
+      'SELECT version FROM schema_migrations',
+    );
+    const applied = new Set(appliedResult.rows.map((r) => r.version));
 
-  const newlyApplied: string[] = [];
-  for (const version of versions) {
-    if (applied.has(version)) continue;
+    const newlyApplied: string[] = [];
+    for (const version of versions) {
+      if (applied.has(version)) continue;
 
-    const sql = await readFile(join(migrationsDir, `${version}.up.sql`), 'utf8');
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(sql);
-      await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [version]);
-      await client.query('COMMIT');
-      newlyApplied.push(version);
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
+      const sql = await readFile(join(migrationsDir, `${version}.up.sql`), 'utf8');
+      try {
+        await lockClient.query('BEGIN');
+        await lockClient.query(sql);
+        await lockClient.query('INSERT INTO schema_migrations (version) VALUES ($1)', [version]);
+        await lockClient.query('COMMIT');
+        newlyApplied.push(version);
+      } catch (err) {
+        await lockClient.query('ROLLBACK');
+        throw err;
+      }
     }
+    return newlyApplied;
+  } finally {
+    await lockClient
+      .query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY])
+      .catch(() => undefined);
+    lockClient.release();
   }
-  return newlyApplied;
 }
 
-/** Revert the latest `steps` applied migrations using `.down.sql` scripts. */
+/** Revert the latest `steps` applied migrations using `.down.sql` scripts (advisory-locked). */
 export async function migrateDown(
   pool: Pool,
   steps = 1,
   migrationsDir = DEFAULT_MIGRATIONS_DIR,
 ): Promise<string[]> {
-  await ensureMigrationsTable(pool);
-  const appliedResult = await pool.query<{ version: string }>(
-    'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT $1',
-    [steps],
-  );
+  const lockClient = await pool.connect();
+  try {
+    await lockClient.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+    await ensureMigrationsTable(lockClient);
+    const appliedResult = await lockClient.query<{ version: string }>(
+      'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT $1',
+      [steps],
+    );
 
-  const reverted: string[] = [];
-  for (const row of appliedResult.rows) {
-    const sql = await readFile(join(migrationsDir, `${row.version}.down.sql`), 'utf8');
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(sql);
-      await client.query('DELETE FROM schema_migrations WHERE version = $1', [row.version]);
-      await client.query('COMMIT');
-      reverted.push(row.version);
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
+    const reverted: string[] = [];
+    for (const row of appliedResult.rows) {
+      const sql = await readFile(join(migrationsDir, `${row.version}.down.sql`), 'utf8');
+      try {
+        await lockClient.query('BEGIN');
+        await lockClient.query(sql);
+        await lockClient.query('DELETE FROM schema_migrations WHERE version = $1', [row.version]);
+        await lockClient.query('COMMIT');
+        reverted.push(row.version);
+      } catch (err) {
+        await lockClient.query('ROLLBACK');
+        throw err;
+      }
     }
+    return reverted;
+  } finally {
+    await lockClient
+      .query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY])
+      .catch(() => undefined);
+    lockClient.release();
   }
-  return reverted;
 }

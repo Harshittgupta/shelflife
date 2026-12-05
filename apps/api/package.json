@@ -11,6 +11,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@shelflife/policy": "workspace:*",
     "pg": "^8.23.1"
   },
   "devDependencies": {

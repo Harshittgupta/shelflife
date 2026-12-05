@@ -11,3 +11,5 @@ ENS) was used for code generation. Every change was reviewed by the team before 
 | Phase 4 (`p03-database-outbox`) | `apps/api/package.json`, `apps/api/src/index.ts`, `apps/api/src/db/*`, `docs/TRACEABILITY.md`, `docs/TASKS.md`, `pnpm-lock.yaml` | Gemini 4 Hydrogen (Antigravity) | |
 | Phase 5 (`p07-hedera-hcs`, sub-task 1) | `.env.example`, `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `packages/hedera/package.json`, `packages/hedera/src/setup-accounts.ts`, `packages/hedera/src/setup-accounts.test.ts` | Gemini 4 Hydrogen (Antigravity) | |
 | Phase 5 (`p07-hedera-hcs`, core) | `packages/hedera/src/{signer,records,publisher,relay,mirror,alerts,setup-treasury,setup-topics,publish-verify,index}.ts`, `packages/hedera/src/hedera.test.ts`, `docs/TRACEABILITY.md`, `docs/TASKS.md`, `package.json` | Gemini 4 Hydrogen (Antigravity) | |
+
+| Phase 6 (`p04-inventory`) | `apps/api/src/{server,main,index}.ts`, `apps/api/src/inventory/{service,inventory.test}.ts`, `apps/web/{index.html,vite.config.ts,public/*}`, `apps/web/src/*`, `docs/TRACEABILITY.md`, `package.json`, `eslint.config.mjs` | Gemini 4 Hydrogen (Antigravity) | |

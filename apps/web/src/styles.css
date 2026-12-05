@@ -1,0 +1,128 @@
+:root {
+  color-scheme: light;
+  font-family:
+    system-ui,
+    -apple-system,
+    Segoe UI,
+    Roboto,
+    sans-serif;
+  background: #f6f7f5;
+  color: #16201a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+}
+
+.shell {
+  max-width: 520px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #e3f2ea;
+  color: #0f5132;
+}
+
+.card {
+  background: #ffffff;
+  border: 1px solid #dce3de;
+  border-radius: 12px;
+  padding: 16px;
+  margin-top: 12px;
+}
+
+label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 12px;
+  margin-bottom: 4px;
+}
+
+input,
+select,
+button {
+  width: 100%;
+  font-size: 15px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #c5d0c9;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+}
+
+.row > * {
+  flex: 1;
+}
+
+button {
+  background: #0f5132;
+  color: #ffffff;
+  border: none;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: #eef2ef;
+  color: #16201a;
+  border: 1px solid #c5d0c9;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.check-row input {
+  width: 20px;
+  height: 20px;
+}
+
+.status {
+  margin-top: 10px;
+  font-size: 13px;
+  color: #36453c;
+}
+
+.error {
+  color: #a61b1b;
+}
+
+.preview {
+  max-width: 100%;
+  max-height: 180px;
+  margin-top: 8px;
+  border-radius: 8px;
+  object-fit: contain;
+  border: 1px solid #dce3de;
+}
+
+.footer {
+  margin-top: 18px;
+  font-size: 12px;
+  color: #536359;
+  text-align: center;
+}

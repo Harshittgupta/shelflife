@@ -13,6 +13,8 @@
     "format:check": "prettier --check .",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run --passWithNoTests",
+    "build": "pnpm --filter @shelflife/web build",
+    "start": "tsx apps/api/src/main.ts",
     "db:migrate": "tsx apps/api/src/db/cli-migrate.ts",
     "hedera:setup-accounts": "tsx packages/hedera/src/setup-accounts.ts",
     "hedera:setup-treasury": "tsx packages/hedera/src/setup-treasury.ts",
