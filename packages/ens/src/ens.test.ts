@@ -104,16 +104,30 @@ describe('packages/ens codecs, specs, PII checks, and updater (§4.9)', () => {
     expect(forecastSpec.ensName).toBe('forecast.shelflife-agents.eth');
     expect(forecastSpec.hederaAccountId).toBe('0.0.11747968');
 
+    const marketMap = Object.fromEntries(marketSpec.texts.map((t) => [t.key, t.value]));
+    expect(marketMap['agent-endpoint[x402]']).toBe('https://shelflife-w5uc.onrender.com/quote');
+    const marketContext = JSON.parse(marketMap['agent-context'] ?? '{}') as Record<string, unknown>;
+    expect(marketContext['ensip31Key']).toBe(ENSIP31_DATA_KEY);
+    expect(marketContext['network']).toBe('hedera:testnet');
+    expect(marketSpec.paymentPreferenceData).not.toBe('0x');
+
+    const forecastMap = Object.fromEntries(forecastSpec.texts.map((t) => [t.key, t.value]));
+    expect(forecastMap['agent-endpoint[x402]']).toBe('');
+    expect(forecastMap['shelflife.sold-by']).toBe('market.shelflife-agents.eth');
+    const forecastContext = JSON.parse(forecastMap['agent-context'] ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(forecastContext['forecastsSoldThrough']).toBe('market.shelflife-agents.eth');
+    expect(forecastContext['x402Endpoint']).toBeUndefined();
+    expect(forecastSpec.paymentPreferenceData).toBe('0x');
+
     for (const spec of [marketSpec, forecastSpec]) {
       const map = Object.fromEntries(spec.texts.map((t) => [t.key, t.value]));
-      expect(map['agent-endpoint[x402]']).toBe('https://shelflife-w5uc.onrender.com/quote');
       expect(map['hcs.topic.fees']).toBe('0.0.11748086');
       expect(map['hcs.topic.costs']).toBe('0.0.11748088');
       expect(map['hcs.topic.forecast-calls']).toBe('0.0.11748089');
       expect(map['hcs.topic.agent-decisions']).toBe('0.0.11748090');
-      const context = JSON.parse(map['agent-context'] ?? '{}') as Record<string, unknown>;
-      expect(context['ensip31Key']).toBe(ENSIP31_DATA_KEY);
-      expect(context['network']).toBe('hedera:testnet');
       expect(() => {
         assertSafeEnsTextRecords(spec.texts);
       }).not.toThrow();

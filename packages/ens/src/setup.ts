@@ -245,7 +245,9 @@ export async function setupEnsAgents(config: EnsConfig): Promise<EnsSetupSummary
       spec.ensName,
       role,
     );
-    const changedTexts = spec.texts.filter(({ key, value }) => resolved.texts[key] !== value);
+    const changedTexts = spec.texts.filter(
+      ({ key, value }) => (resolved.texts[key] ?? '') !== value,
+    );
     const needsCoinUpdate = resolved.hederaAccountId !== spec.hederaAccountId;
 
     if (needsCoinUpdate || changedTexts.length > 0) {
@@ -264,7 +266,7 @@ export async function setupEnsAgents(config: EnsConfig): Promise<EnsSetupSummary
       updatedRecords = true;
     }
 
-    const currentPayPref = (resolved.paymentPreferencesHex ?? '').toLowerCase();
+    const currentPayPref = (resolved.paymentPreferencesHex ?? '0x').toLowerCase();
     if (currentPayPref !== spec.paymentPreferenceData.toLowerCase()) {
       const setDataHash = await walletClient.writeContract({
         address: parentResolver,

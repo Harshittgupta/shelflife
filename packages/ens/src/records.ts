@@ -16,6 +16,7 @@ export const STATIC_ENS_TEXT_KEYS = [
   'agent-context',
   'agent-endpoint[x402]',
   'agent-capabilities',
+  'shelflife.sold-by',
   'hcs.topic.fees',
   'hcs.topic.costs',
   'hcs.topic.forecast-calls',
@@ -90,8 +91,8 @@ const ROLE_METADATA: Record<
   },
   forecast: {
     description:
-      'ShelfLife Forecast Agent: computes deterministic expiry markdown schedules, cold-chain policy verdicts, and shop demand forecasts over x402.',
-    capabilities: ['x402-seller', 'markdown-pricing', 'policy-evaluation', 'demand-forecast'],
+      'ShelfLife Forecast Agent: computes deterministic expiry markdown schedules, cold-chain policy verdicts, and demand forecasts (sold via market.shelflife-agents.eth).',
+    capabilities: ['markdown-pricing', 'policy-evaluation', 'demand-forecast'],
     path: '/quote',
   },
 };
@@ -251,6 +252,7 @@ export function buildAgentStaticSpec(role: EnsAgentRole, config: EnsConfig): Ens
 
   const label = role;
   const ensName = `${label}.${config.parentName}`;
+  const marketEnsName = `market.${config.parentName}`;
   const meta = ROLE_METADATA[role];
   const endpointUrl = `${config.publicBaseUrl}${meta.path}`;
   const hcsTopics = {
@@ -260,28 +262,44 @@ export function buildAgentStaticSpec(role: EnsAgentRole, config: EnsConfig): Ens
     agentDecisions: config.topics.agentDecisions ?? null,
   };
 
-  const agentContext = JSON.stringify({
-    v: 1,
-    agentRole: role,
-    ensLabel: `${label}.${config.parentName}`,
-    network: 'hedera:testnet',
-    evmChainId: Number(HEDERA_TESTNET_EVM_CHAIN_ID),
-    hederaAccountId,
-    capabilities: meta.capabilities,
-    x402Endpoint: endpointUrl,
-    acceptedAssets: [
-      { symbol: 'USDC', tokenId: config.usdcTokenId, network: 'hedera:testnet' },
-      { symbol: 'HBAR', tokenId: '0.0.0', network: 'hedera:testnet' },
-    ],
-    ensip31Key: ENSIP31_DATA_KEY,
-    hcsTopics,
-  });
+  const agentContext = JSON.stringify(
+    role === 'market'
+      ? {
+          v: 1,
+          agentRole: role,
+          ensLabel: ensName,
+          network: 'hedera:testnet',
+          evmChainId: Number(HEDERA_TESTNET_EVM_CHAIN_ID),
+          hederaAccountId,
+          capabilities: meta.capabilities,
+          x402Endpoint: endpointUrl,
+          acceptedAssets: [
+            { symbol: 'USDC', tokenId: config.usdcTokenId, network: 'hedera:testnet' },
+            { symbol: 'HBAR', tokenId: '0.0.0', network: 'hedera:testnet' },
+          ],
+          ensip31Key: ENSIP31_DATA_KEY,
+          hcsTopics,
+        }
+      : {
+          v: 1,
+          agentRole: role,
+          ensLabel: ensName,
+          network: 'hedera:testnet',
+          evmChainId: Number(HEDERA_TESTNET_EVM_CHAIN_ID),
+          hederaAccountId,
+          capabilities: meta.capabilities,
+          forecastsSoldThrough: marketEnsName,
+          note: `Forecasts are priced and sold through ${marketEnsName}; this agent has no direct x402 payment endpoint.`,
+          hcsTopics,
+        },
+  );
 
   const texts: EnsTextRecordEntry[] = [
     { key: 'description', value: meta.description },
     { key: 'agent-context', value: agentContext },
-    { key: 'agent-endpoint[x402]', value: endpointUrl },
+    { key: 'agent-endpoint[x402]', value: role === 'market' ? endpointUrl : '' },
     { key: 'agent-capabilities', value: meta.capabilities.join(',') },
+    ...(role === 'forecast' ? [{ key: 'shelflife.sold-by', value: marketEnsName }] : []),
     ...(config.topics.fees ? [{ key: 'hcs.topic.fees', value: config.topics.fees }] : []),
     ...(config.topics.costs ? [{ key: 'hcs.topic.costs', value: config.topics.costs }] : []),
     ...(config.topics.forecastCalls
@@ -300,7 +318,8 @@ export function buildAgentStaticSpec(role: EnsAgentRole, config: EnsConfig): Ens
     ensName,
     hederaAccountId,
     texts,
-    paymentPreferenceData: encodeEnsip31HederaPaymentPreferences(config.usdcTokenId),
+    paymentPreferenceData:
+      role === 'market' ? encodeEnsip31HederaPaymentPreferences(config.usdcTokenId) : '0x',
   };
 }
 
