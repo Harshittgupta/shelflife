@@ -22,6 +22,18 @@ Built from scratch at **ETHGlobal Agentic Markets** (Classic track) · Hedera te
 
 Revenue from outside counterparties: TODO exact figure and how it was verified.
 
+### Hedera highlights
+
+- **Agent-to-agent retry-safety audit & fix:** Another team's x402 shopper agent caught a non-retry-safe edge case on `/quote` (`"retry-safe: no"`), we shipped idempotent replay + `Idempotency-Key` + x402 `payment-identifier` in commit `f34e204`, logged the fix and re-audit on HCS `agent-decisions` (`0.0.11748090` `seq 13` & `seq 17`), and their re-run confirmed `"retry-safe: yes"` with one payment and zero duplicate settlement ([HashScan tx](https://hashscan.io/testnet/transaction/0.0.7162784-1796561693-427223443)).
+
+## Found and fixed with another team's agent
+
+Another team's x402 shopper service tested ShelfLife's live `/quote` endpoint and flagged `"retry-safe: no"` because retrying an already-redeemed payment proof returned `402` instead of returning the response the client had already paid for. We shipped idempotent response replay (`x402_payment_proofs`), `Idempotency-Key` support, the x402 `payment-identifier` extension, and per-proof concurrency locking in commit [`f34e204`](https://github.com/Harshittgupta/shelflife/commit/f34e204e585e05371f221e62b09949930af6f69c) and recorded it on HCS. On their re-run, the external shopper agent paid once (`0.05 USDC`), retried with the same idempotency key with zero second charge, and flipped the check to `"retry-safe: yes"`.
+
+- First shopper audit (`1 HBAR`): [`0.0.11727236-1796534320-953428010`](https://hashscan.io/testnet/transaction/0.0.11727236-1796534320-953428010) · HCS `agent-decisions` `seq 1`: [`0.0.11747969-1796534453-795212537`](https://hashscan.io/testnet/transaction/0.0.11747969-1796534453-795212537)
+- Fix logged (`seq 13`): [`0.0.11747969-1796560812-095542399`](https://hashscan.io/testnet/transaction/0.0.11747969-1796560812-095542399) · Re-audit outside payment (`0.05 USDC`): [`0.0.7162784-1796561693-427223443`](https://hashscan.io/testnet/transaction/0.0.7162784-1796561693-427223443) · Re-audit confirmed (`seq 17`): [`0.0.11747969-1796566375-992364216`](https://hashscan.io/testnet/transaction/0.0.11747969-1796566375-992364216)
+- Full timeline: [docs/VERIFIED.md](./docs/VERIFIED.md#16-external-audit-retry-safety)
+
 ## ENS integration
 
 | What | Code | Live proof |

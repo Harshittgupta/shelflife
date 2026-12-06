@@ -377,3 +377,23 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 - **HCS `agent-decisions` Entry (`0.0.11748090`, sequence `13`):**
   - Reason logged: `"external audit reported /quote not retry-safe; fixed with idempotent replay"` with `commitHash: "f34e204e585e05371f221e62b09949930af6f69c"`
   - Transaction: `0.0.11747969-1796560812-095542399` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796560812-095542399)
+
+---
+
+## 16. External audit: retry safety
+
+- **Date verified:** 2026-12-06
+- **First audit (double-charge check):**
+  - ShelfLife market agent (`0.0.11747969`) paid `100,000,000` tinybars (`1 HBAR`) to external shopper service (`0.0.11727234`): `0.0.11727236-1796534320-953428010` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11727236-1796534320-953428010).
+  - Shopper test probes to Render `/quote` settled `50,000` USDC units (`0.05 USDC`) each (`0.0.7162784-1796534319-704760694` and `0.0.7162784-1796534328-293482587`); no double charge was detected, logged to HCS `agent-decisions` (`0.0.11748090`, `seq 1`): `0.0.11747969-1796534453-795212537` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796534453-795212537).
+- **Retry-safety finding (`"retry-safe: no"`):**
+  - Another team's x402 shopper service tested `/quote` and reported `"retry-safe: no"` — retrying a previously redeemed payment proof returned `402 Payment Required` (`reused_proof`), so a paying client experiencing a timeout or retry could receive no response after paying.
+- **Fix & HCS decision log (`commit f34e204`, `agent-decisions` `seq 13`):**
+  - Fixed `/quote` (and `/forecast`) with cached idempotent replay stored in `x402_payment_proofs`, `Idempotency-Key` header support, the official x402 `payment-identifier` extension, and per-proof concurrency locking returning `409 Conflict` on parameter mismatch (`commit` `f34e204e585e05371f221e62b09949930af6f69c`).
+  - Logged to HCS `agent-decisions` (`0.0.11748090`, `seq 13`): `0.0.11747969-1796560812-095542399` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796560812-095542399).
+- **External re-audit (`"retry-safe: yes"`):**
+  - The external shopper service (`0.0.11727234`) re-tested `/quote` after `f34e204`: it paid once (`50,000` USDC units = `0.05 USDC` to `0.0.11747969`, consensus `1796561702.100745403`), retried with the same idempotency key with zero second settlement on Hedera, and reported `"retry-safe: yes"`.
+  - **Outside USDC settlement tx:** `0.0.7162784-1796561693-427223443` — [HashScan](https://hashscan.io/testnet/transaction/0.0.7162784-1796561693-427223443)
+  - **HCS `forecast-calls` (`0.0.11748089`, `seq 5`):** `0.0.11747969-1796561921-015387304` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796561921-015387304)
+- **HCS `agent-decisions` re-audit entry (`0.0.11748090`, `seq 17`):**
+  - Logged `"external re-audit confirmed retry-safe"` referencing `txRef: "0.0.7162784-1796561693-427223443"`: `0.0.11747969-1796566375-992364216` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796566375-992364216).
