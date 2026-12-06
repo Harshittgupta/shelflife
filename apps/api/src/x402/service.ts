@@ -651,6 +651,18 @@ export class X402Service {
     return [];
   }
 
+  async getActivePriceTinybars(): Promise<bigint> {
+    const res = await this.readPool.query<{ quote_price_tinybars: string | null }>(
+      `SELECT quote_price_tinybars::text FROM market_agent_state WHERE id = 'default'`,
+    );
+    const raw = res.rows[0]?.quote_price_tinybars;
+    if (raw) {
+      const parsed = BigInt(raw);
+      if (parsed > 0n) return parsed;
+    }
+    return this.priceTinybars;
+  }
+
   private build402Result(
     params: {
       requestUrl: string;
@@ -658,12 +670,13 @@ export class X402Service {
     },
     errorMessage: string,
     reason?: string,
+    activePriceTinybars = this.priceTinybars,
   ): X402EndpointResult {
     const { paymentRequired, encodedHeader } = buildX402PaymentRequired({
       resourceUrl: params.requestUrl,
       description: params.description,
       priceUsdcUnits: this.priceUsdcUnits,
-      priceTinybars: this.priceTinybars,
+      priceTinybars: activePriceTinybars,
       payToAccountId: this.marketAccountId,
       usdcTokenId: this.usdcTokenId,
       feePayerAccountId: this.blockyFeePayer,
@@ -692,13 +705,14 @@ export class X402Service {
     headers: Record<string, string | string[] | undefined>;
     computeResponse: () => Record<string, unknown>;
   }): Promise<X402EndpointResult> {
+    const activePriceTinybars = await this.getActivePriceTinybars();
     const paymentSigHeader =
       headerLookup(params.headers, 'payment-signature') ??
       headerLookup(params.headers, 'x-payment');
     const directTxIdHeader = headerLookup(params.headers, 'x-hedera-txid');
 
     if (!paymentSigHeader && !directTxIdHeader) {
-      return this.build402Result(params, 'Payment Required');
+      return this.build402Result(params, 'Payment Required', undefined, activePriceTinybars);
     }
 
     let decodedPayload: PaymentPayload | null = null;
@@ -757,11 +771,12 @@ export class X402Service {
                 creditTinybars += BigInt(amt.toTinybars().toString());
               }
             }
-            if (creditTinybars < this.priceTinybars) {
+            if (creditTinybars < activePriceTinybars) {
               return this.build402Result(
                 params,
-                `Underpaid proof: transaction transfers ${creditTinybars.toString()} tinybars, require ${this.priceTinybars.toString()}`,
+                `Underpaid proof: transaction transfers ${creditTinybars.toString()} tinybars, require ${activePriceTinybars.toString()}`,
                 'underpaid_proof',
+                activePriceTinybars,
               );
             }
           } else {
@@ -819,7 +834,7 @@ export class X402Service {
         resourceUrl: params.requestUrl,
         description: params.description,
         priceUsdcUnits: this.priceUsdcUnits,
-        priceTinybars: this.priceTinybars,
+        priceTinybars: activePriceTinybars,
         payToAccountId: this.marketAccountId,
         usdcTokenId: this.usdcTokenId,
         feePayerAccountId: this.blockyFeePayer,
@@ -860,7 +875,7 @@ export class X402Service {
       feePayerAccountId: this.blockyFeePayer,
       usdcTokenId: this.usdcTokenId,
       priceUsdcUnits: this.priceUsdcUnits,
-      priceTinybars: this.priceTinybars,
+      priceTinybars: activePriceTinybars,
       expectedAsset,
     });
     if (!mirrorCheck.ok) {
@@ -868,6 +883,7 @@ export class X402Service {
         params,
         mirrorCheck.reason,
         mirrorCheck.reason.startsWith('Underpaid') ? 'underpaid_proof' : 'mirror_unverified',
+        activePriceTinybars,
       );
     }
 

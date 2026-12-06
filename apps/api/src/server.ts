@@ -31,6 +31,7 @@ export interface AppServerOptions {
   writePool: Pool;
   readPool: Pool;
   x402?: X402Service | undefined;
+  getAgentLedger?: (() => Promise<Record<string, unknown>>) | undefined;
   webDistDir?: string | undefined;
   network?: string | undefined;
   nowMs?: (() => number) | undefined;
@@ -138,6 +139,16 @@ export function createAppServer(options: AppServerOptions): Server {
             service: 'shelflife-api',
             network: networkLabel,
           });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/agent/ledger') {
+          if (!options.getAgentLedger) {
+            sendJson(res, 503, { error: 'Agent ledger not configured' });
+            return;
+          }
+          const ledger = await options.getAgentLedger();
+          sendJson(res, 200, ledger, { 'Cache-Control': 'no-store' });
           return;
         }
 

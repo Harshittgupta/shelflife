@@ -10,7 +10,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §3 System overview | `apps/api`, `apps/web`, `packages/*` | API gateway + module integration smoke test | Planned |
 | §4.1 Inventory capture | `apps/api/src/inventory/service.ts`, `apps/api/src/server.ts`, `apps/web/src/` | `apps/api/src/inventory/inventory.test.ts`, `apps/web/src/capture-logic.test.ts` | Done (pending live shop batch gate) |
 | §4.2 Core backend (Postgres, outbox, idempotency) | `apps/api/src/db/` | `apps/api/src/db/db.test.ts` | Done |
-| §4.3 Agent runtime | `packages/agents` | Tool allow-list & `agent_decisions` logging tests | Planned |
+| §4.3 Agent runtime | `packages/agents/src/{prompts,market,ledger,index}.ts`, `apps/api/src/agents/market-runner.ts` | `packages/agents/src/market.test.ts`, `apps/api/src/agents/market-runner.test.ts` | In Progress (Market agent loop done) |
 | §4.4 Policy engine and guardrails | `packages/policy/src/index.ts` | `packages/policy/src/index.test.ts` (Layer 1) | In Progress (Layer 1 Done) |
 | §4.5 Pricing engine | `packages/pricing/src/index.ts` | `packages/pricing/src/index.test.ts` | Done |
 | §4.6 Money: Rail A (UPI direct) | `apps/api`, `apps/web` | UPI URI, reservation window & handoff tests | Planned |
@@ -20,7 +20,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §4.9 ENS identity (ENSv2 on Sepolia) | `packages/ens` | Sepolia ENSv2 subname & record update tests | Planned |
 | §4.10 Shop onboarding (light) | `apps/api`, `apps/web` | Shop approval gate & outside-agent key cap tests | Planned |
 | §4.11 Handoff verification | `apps/api`, `apps/web` | Hash verification, timeout & dispute lock tests | Planned |
-| §4.12 Market agent treasury controller | `packages/agents`, `packages/policy` | Deterministic action order & fee band tests | Planned |
+| §4.12 Market agent treasury controller | `packages/agents/src/{market,ledger,prompts}.ts`, `apps/api/src/{agents/market-runner.ts,db/migrations/0006_market_agent_state.*,server.ts,main.ts}`, `packages/hedera/src/records.ts` | `packages/agents/src/market.test.ts`, `apps/api/src/agents/market-runner.test.ts` | Done |
 | §4.13 Shop-to-shop trades (optional) | `apps/api`, `packages/escrow`, `packages/policy` | Opt-in, dual-bound & escrow settlement tests | Planned |
 | §4.14 Configuration defaults | `apps/api`, `packages/*`, `.env.example` | Config validation & integer money-unit tests | In Progress |
 | §5 Core data model | `apps/api/src/db/migrations/0001_initial.up.sql` | `apps/api/src/db/db.test.ts` (up/down & triggers) | Done |

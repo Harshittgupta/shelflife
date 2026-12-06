@@ -1,7 +1,17 @@
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MirrorNodeClient, TESTNET_USDC_TOKEN_ID, usdCentsToTinybars } from '@shelflife/hedera';
+import {
+  MirrorNodeClient,
+  TESTNET_USDC_TOKEN_ID,
+  createHederaSignerFromEnv,
+  usdCentsToTinybars,
+} from '@shelflife/hedera';
+import {
+  createInProcessMarketLoop,
+  readPublicAgentLedger,
+  resolveLedgerTopicMapFromEnv,
+} from './agents/market-runner.js';
 import { migrateUp } from './db/migrate.js';
 import { createDbPools } from './db/pool.js';
 import { createAppServer } from './server.js';
@@ -40,8 +50,15 @@ async function start(): Promise<void> {
   await migrateUp(pools.writePool);
 
   const marketAccountId = process.env['MARKET_AGENT_ACCOUNT_ID']?.trim() ?? '';
+  const treasuryAccountId = process.env['TREASURY_ACCOUNT_ID']?.trim() || undefined;
+  const usdcTokenId = process.env['USDC_TOKEN_ID']?.trim() || TESTNET_USDC_TOKEN_ID;
+  const network: 'testnet' | 'mainnet' =
+    process.env['HEDERA_NETWORK']?.trim() === 'mainnet' ? 'mainnet' : 'testnet';
+  const ourAccounts = parseOurAccountsSet(process.env);
   const mirrorNode = new MirrorNodeClient(process.env['MIRROR_NODE_URL']);
   const priceTinybars = await resolveQuotePriceTinybars(mirrorNode);
+  const topics = resolveLedgerTopicMapFromEnv(process.env);
+
   const x402 = marketAccountId
     ? new X402Service({
         writePool: pools.writePool,
@@ -50,10 +67,38 @@ async function start(): Promise<void> {
         marketAccountId,
         priceUsdcUnits: BigInt(process.env['FORECAST_PRICE_USDC_UNITS']?.trim() || '50000'),
         priceTinybars,
-        usdcTokenId: process.env['USDC_TOKEN_ID']?.trim() || TESTNET_USDC_TOKEN_ID,
-        ourAccounts: parseOurAccountsSet(process.env),
+        usdcTokenId,
+        ourAccounts,
       })
     : undefined;
+
+  const getAgentLedger = marketAccountId
+    ? () =>
+        readPublicAgentLedger({
+          mirrorNode,
+          marketAccountId,
+          treasuryAccountId,
+          usdcTokenId,
+          topics,
+          ourAccounts,
+          network,
+        })
+    : undefined;
+
+  const marketLoop =
+    marketAccountId && process.env['MARKET_AGENT_PRIVATE_KEY']?.trim()
+      ? createInProcessMarketLoop({
+          writePool: pools.writePool,
+          readPool: pools.readPool,
+          mirrorNode,
+          signer: createHederaSignerFromEnv(process.env),
+          marketAccountId,
+          treasuryAccountId,
+          usdcTokenId,
+          ourAccounts,
+          baseQuotePriceTinybars: priceTinybars,
+        })
+      : null;
 
   const webDistDir = resolve(rootDir, 'apps/web/dist');
   const port = Number(process.env['PORT']?.trim() || '3000');
@@ -61,15 +106,18 @@ async function start(): Promise<void> {
     writePool: pools.writePool,
     readPool: pools.readPool,
     x402,
+    getAgentLedger,
     webDistDir: existsSync(webDistDir) ? webDistDir : undefined,
-    network: process.env['HEDERA_NETWORK']?.trim() || 'testnet',
+    network,
   });
 
   server.listen(port, '0.0.0.0', () => {
     process.stdout.write(`ShelfLife API listening on 0.0.0.0:${String(port)}\n`);
+    marketLoop?.start();
   });
 
   const shutdown = (): void => {
+    marketLoop?.stop();
     server.close(() => {
       void pools.close();
     });

@@ -67,6 +67,13 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 | `UPI_PAYMENT_WINDOW_MINUTES` | Yes | UPI payment window |
 | `FORECAST_PRICE_USDC_UNITS` | Yes | x402 USDC price (`50000` = 0.05 USDC) |
 | `QUOTE_PRICE_TINYBARS` | Yes | x402 HBAR price in tinybars (~0.05 USD via `/api/v1/network/exchangerate`) |
+| `QUOTE_PRICE_MIN_TINYBARS` | Optional | Minimum HBAR quote price bound (default `50000000`) |
+| `QUOTE_PRICE_MAX_TINYBARS` | Optional | Maximum HBAR quote price bound (default `200000000`) |
+| `QUOTE_PRICE_STEP_TINYBARS` | Optional | Market agent quote price step in tinybars (default `10000000`) |
+| `MARKET_BALANCE_FLOOR_TINYBARS` | Optional | Pause paid x402 sales below this tinybar floor (default `100000000`) |
+| `MARKET_LOW_RUNWAY_TINYBARS` | Optional | Runway threshold triggering quote/fee step-up (default `300000000`) |
+| `MARKET_WORKING_BALANCE_TINYBARS` | Optional | Target HBAR working balance kept when sweeping treasury (default `1000000000`) |
+| `MARKET_LOOP_INTERVAL_SECONDS` | Optional | In-process market agent & outbox loop interval (default `300`) |
 | `MARKET_X402_INPUT_URL` | Yes | External shopper double-charge verifier URL |
 | `MARKET_X402_MAX_USDC_UNITS` | Optional | Cap for external USDC x402 input |
 | `ESCROW_PAUSED` | Yes | Safety circuit breaker (`false` in normal operation) |

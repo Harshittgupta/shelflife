@@ -1,0 +1,495 @@
+import { AccountId, Client } from '@hiero-ledger/sdk';
+import {
+  DEFAULT_MARKET_AGENT_BOUNDS,
+  MarketAgentController,
+  defaultHederaTreasurySweepExecutor,
+  readMarketLedgerFromHedera,
+  type LedgerTopicMap,
+  type MarketAgentBounds,
+  type MarketStateStore,
+  type PersistedMarketAgentState,
+} from '@shelflife/agents';
+import {
+  HcsPublisher,
+  HederaSigner,
+  MirrorNodeClient,
+  OutboxRelay,
+  createSdkHcsTransport,
+  type OutboxRow,
+  type OutboxStore,
+} from '@shelflife/hedera';
+import type { Pool } from 'pg';
+import { withOutboxTransaction } from '../db/outbox.js';
+
+export const DEFAULT_MARKET_LOOP_INTERVAL_SECONDS = 300;
+export const DEFAULT_TREASURY_ACCOUNT_ID = '0.0.11748076';
+
+function serializeBigIntRecord(map: Record<string, bigint>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(map).sort()) {
+    const val = map[key];
+    if (val !== undefined) out[key] = val.toString();
+  }
+  return out;
+}
+
+/**
+ * Restart-safe Postgres adapter storing `market_agent_state`, `agent_decisions`, `x402_sales_state`,
+ * and atomic outbox events in one transaction (§4.2, §4.12).
+ */
+export class PgMarketStateStore implements MarketStateStore {
+  private readonly writePool: Pool;
+  private readonly readPool: Pool;
+
+  constructor(writePool: Pool, readPool: Pool = writePool) {
+    this.writePool = writePool;
+    this.readPool = readPool;
+  }
+
+  async loadState(defaults: {
+    quotePriceTinybars: bigint;
+    feeBps: number;
+  }): Promise<PersistedMarketAgentState> {
+    const res = await this.readPool.query<{
+      quote_price_tinybars: string | null;
+      fee_bps: number;
+      last_price_step_at: Date | string | null;
+      last_ledger_fingerprint: string | null;
+    }>(
+      `SELECT quote_price_tinybars::text, fee_bps, last_price_step_at, last_ledger_fingerprint
+         FROM market_agent_state
+        WHERE id = 'default'`,
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return {
+        quotePriceTinybars: defaults.quotePriceTinybars,
+        feeBps: defaults.feeBps,
+        lastPriceStepAtMs: null,
+        lastLedgerFingerprint: null,
+      };
+    }
+
+    const parsedStepMs =
+      row.last_price_step_at instanceof Date
+        ? row.last_price_step_at.getTime()
+        : typeof row.last_price_step_at === 'string'
+          ? Date.parse(row.last_price_step_at)
+          : NaN;
+
+    return {
+      quotePriceTinybars: row.quote_price_tinybars
+        ? BigInt(row.quote_price_tinybars)
+        : defaults.quotePriceTinybars,
+      feeBps: row.fee_bps,
+      lastPriceStepAtMs: Number.isFinite(parsedStepMs) ? parsedStepMs : null,
+      lastLedgerFingerprint: row.last_ledger_fingerprint,
+    };
+  }
+
+  async persistCycle(params: {
+    nextState: PersistedMarketAgentState;
+    pausePaidSales: boolean;
+    pauseReason: string | null;
+    agentDecisionRow: {
+      agent: string;
+      promptVersion: string;
+      inputsHash: string;
+      toolCall: string;
+      outcome: string;
+    };
+    outboxEvents: ReadonlyArray<{
+      event: string;
+      hcsTopic: string;
+      payload: Record<string, unknown>;
+    }>;
+    nowMs: number;
+  }): Promise<void> {
+    const lastStepIso =
+      params.nextState.lastPriceStepAtMs !== null
+        ? new Date(params.nextState.lastPriceStepAtMs).toISOString()
+        : null;
+    const nowIso = new Date(params.nowMs).toISOString();
+
+    await withOutboxTransaction(this.writePool, async ({ client, enqueueOutbox }) => {
+      await client.query(
+        `INSERT INTO market_agent_state (
+           id, quote_price_tinybars, fee_bps, last_price_step_at, last_ledger_fingerprint, last_cycle_at, updated_at
+         )
+         VALUES ('default', $1, $2, $3::timestamptz, $4, $5::timestamptz, now())
+         ON CONFLICT (id) DO UPDATE
+           SET quote_price_tinybars = EXCLUDED.quote_price_tinybars,
+               fee_bps = EXCLUDED.fee_bps,
+               last_price_step_at = EXCLUDED.last_price_step_at,
+               last_ledger_fingerprint = EXCLUDED.last_ledger_fingerprint,
+               last_cycle_at = EXCLUDED.last_cycle_at,
+               updated_at = now()`,
+        [
+          params.nextState.quotePriceTinybars.toString(),
+          params.nextState.feeBps,
+          lastStepIso,
+          params.nextState.lastLedgerFingerprint,
+          nowIso,
+        ],
+      );
+
+      if (params.pausePaidSales) {
+        await client.query(
+          `INSERT INTO x402_sales_state (id, paused, pause_reason, updated_at)
+           VALUES ('default', TRUE, $1, now())
+           ON CONFLICT (id) DO UPDATE
+             SET paused = TRUE,
+                 pause_reason = EXCLUDED.pause_reason,
+                 updated_at = now()`,
+          [params.pauseReason ?? 'Market agent low balance'],
+        );
+      } else {
+        // Never overwrite an external shopper double-charge pause; only recover from a prior low-balance pause.
+        await client.query(
+          `UPDATE x402_sales_state
+              SET paused = FALSE,
+                  pause_reason = NULL,
+                  updated_at = now()
+            WHERE id = 'default'
+              AND paused = TRUE
+              AND pause_reason LIKE 'Market agent low balance%'`,
+        );
+      }
+
+      await client.query(
+        `INSERT INTO agent_decisions (agent, prompt_version, inputs_hash, tool_call, outcome, ts)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
+        [
+          params.agentDecisionRow.agent,
+          params.agentDecisionRow.promptVersion,
+          params.agentDecisionRow.inputsHash,
+          params.agentDecisionRow.toolCall,
+          params.agentDecisionRow.outcome,
+          nowIso,
+        ],
+      );
+
+      for (const evt of params.outboxEvents) {
+        enqueueOutbox(evt);
+      }
+    });
+  }
+}
+
+/** Postgres adapter for the in-process crash-safe `OutboxRelay` (§4.2). */
+export class PgOutboxStore implements OutboxStore {
+  private readonly writePool: Pool;
+
+  constructor(writePool: Pool) {
+    this.writePool = writePool;
+  }
+
+  async fetchUnpublished(limit: number): Promise<OutboxRow[]> {
+    const res = await this.writePool.query<{
+      id: string | number;
+      event: string;
+      payload: Record<string, unknown>;
+      hcs_topic: string;
+    }>(
+      `SELECT id, event, payload, hcs_topic
+         FROM ledger_outbox
+        WHERE published_at IS NULL
+        ORDER BY id ASC
+        LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.id),
+      event: r.event,
+      payload: r.payload,
+      hcs_topic: r.hcs_topic,
+    }));
+  }
+
+  async markPublished(id: number, hcsSeq: number): Promise<void> {
+    await this.writePool.query(
+      `UPDATE ledger_outbox
+          SET hcs_seq = $1,
+              published_at = now()
+        WHERE id = $2`,
+      [hcsSeq, id],
+    );
+  }
+}
+
+export function resolveMarketAgentBoundsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): MarketAgentBounds {
+  const numOr = (key: string, fallback: number): number => {
+    const raw = env[key]?.trim();
+    if (!raw) return fallback;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) ? n : fallback;
+  };
+  const bigOr = (key: string, fallback: bigint): bigint => {
+    const raw = env[key]?.trim();
+    if (!raw) return fallback;
+    return BigInt(raw);
+  };
+
+  const lowBalance = bigOr(
+    'LOW_BALANCE_THRESHOLD_TINYBARS',
+    DEFAULT_MARKET_AGENT_BOUNDS.balanceFloorTinybars,
+  );
+
+  return {
+    quotePriceMinTinybars: bigOr(
+      'QUOTE_PRICE_MIN_TINYBARS',
+      DEFAULT_MARKET_AGENT_BOUNDS.quotePriceMinTinybars,
+    ),
+    quotePriceMaxTinybars: bigOr(
+      'QUOTE_PRICE_MAX_TINYBARS',
+      DEFAULT_MARKET_AGENT_BOUNDS.quotePriceMaxTinybars,
+    ),
+    quotePriceStepTinybars: bigOr(
+      'QUOTE_PRICE_STEP_TINYBARS',
+      DEFAULT_MARKET_AGENT_BOUNDS.quotePriceStepTinybars,
+    ),
+    feeDefaultBps: numOr('FEE_DEFAULT_BPS', DEFAULT_MARKET_AGENT_BOUNDS.feeDefaultBps),
+    minFeeBps: numOr('MIN_FEE_BPS', DEFAULT_MARKET_AGENT_BOUNDS.minFeeBps),
+    maxFeeBps: numOr('MAX_FEE_BPS', DEFAULT_MARKET_AGENT_BOUNDS.maxFeeBps),
+    feeStepBps: numOr('FEE_STEP_BPS', DEFAULT_MARKET_AGENT_BOUNDS.feeStepBps),
+    minIntervalMs:
+      numOr(
+        'FEE_MIN_INTERVAL_MINUTES',
+        Math.round(DEFAULT_MARKET_AGENT_BOUNDS.minIntervalMs / 60_000),
+      ) * 60_000,
+    balanceFloorTinybars: bigOr('MARKET_BALANCE_FLOOR_TINYBARS', lowBalance),
+    lowRunwayBalanceTinybars: bigOr(
+      'MARKET_LOW_RUNWAY_TINYBARS',
+      DEFAULT_MARKET_AGENT_BOUNDS.lowRunwayBalanceTinybars,
+    ),
+    minRunwayDays: numOr('MARKET_MIN_RUNWAY_DAYS', DEFAULT_MARKET_AGENT_BOUNDS.minRunwayDays),
+    workingBalanceTinybars: bigOr(
+      'MARKET_WORKING_BALANCE_TINYBARS',
+      DEFAULT_MARKET_AGENT_BOUNDS.workingBalanceTinybars,
+    ),
+    minSweepTinybars: bigOr(
+      'MARKET_SWEEP_MIN_TINYBARS',
+      DEFAULT_MARKET_AGENT_BOUNDS.minSweepTinybars,
+    ),
+    sweepFeeReserveTinybars: DEFAULT_MARKET_AGENT_BOUNDS.sweepFeeReserveTinybars,
+    perTxMaxTinybars: bigOr('PER_TX_MAX_TINYBARS', DEFAULT_MARKET_AGENT_BOUNDS.perTxMaxTinybars),
+  };
+}
+
+export function resolveLedgerTopicMapFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): LedgerTopicMap {
+  return {
+    fees: env['HCS_TOPIC_FEES']?.trim() || undefined,
+    costs: env['HCS_TOPIC_COSTS']?.trim() || undefined,
+    'forecast-calls': env['HCS_TOPIC_FORECAST_CALLS']?.trim() || undefined,
+    'agent-decisions': env['HCS_TOPIC_AGENT_DECISIONS']?.trim() || undefined,
+  };
+}
+
+/**
+ * Public read-only `/agent/ledger` builder: reads exclusively from Hedera Mirror Node + HCS
+ * topics (never Postgres; §4.7, §4.12).
+ */
+export async function readPublicAgentLedger(params: {
+  mirrorNode: Pick<
+    MirrorNodeClient,
+    'fetchAccountBalance' | 'fetchTopicMessages' | 'fetchAccountTransactions'
+  >;
+  marketAccountId: string;
+  treasuryAccountId?: string | undefined;
+  usdcTokenId: string;
+  topics: LedgerTopicMap;
+  ourAccounts: ReadonlySet<string>;
+  network?: 'testnet' | 'mainnet' | undefined;
+}): Promise<Record<string, unknown>> {
+  const network = params.network ?? 'testnet';
+  const snapshot = await readMarketLedgerFromHedera(params);
+  const hashscanBase = `https://hashscan.io/${network}`;
+
+  return {
+    network: snapshot.network,
+    source: 'hedera_mirror_node_and_hcs',
+    marketAccount: {
+      accountId: snapshot.marketAccountId,
+      balanceTinybars: snapshot.balanceTinybars.toString(),
+      usdcUnits: snapshot.usdcBalanceUnits.toString(),
+      hashscanUrl: `${hashscanBase}/account/${snapshot.marketAccountId}`,
+    },
+    treasuryAccount: snapshot.treasuryAccountId
+      ? {
+          accountId: snapshot.treasuryAccountId,
+          balanceTinybars: snapshot.treasuryBalanceTinybars?.toString() ?? '0',
+          hashscanUrl: `${hashscanBase}/account/${snapshot.treasuryAccountId}`,
+        }
+      : null,
+    totals: {
+      countedRecords: snapshot.countedRecords,
+      excludedVerificationRecords: snapshot.excludedVerificationRecords,
+      excludedInternalRecords: snapshot.excludedInternalRecords,
+      revenueByAsset: serializeBigIntRecord(snapshot.revenueByAsset),
+      costsByAsset: serializeBigIntRecord(snapshot.costsByAsset),
+      trailing7dRevenueByAsset: serializeBigIntRecord(snapshot.trailingRevenueByAsset),
+      trailing7dCostsByAsset: serializeBigIntRecord(snapshot.trailingCostsByAsset),
+    },
+    recentEntries: snapshot.recentEntries,
+  };
+}
+
+export interface InProcessMarketLoopHandle {
+  runTickOnce: () => Promise<void>;
+  start: () => void;
+  stop: () => void;
+}
+
+/** Build the scheduled in-process OutboxRelay + MarketAgentController loop (§4.2, §4.12, §16). */
+export function createInProcessMarketLoop(params: {
+  writePool: Pool;
+  readPool: Pool;
+  mirrorNode: MirrorNodeClient;
+  signer: HederaSigner;
+  marketAccountId: string;
+  treasuryAccountId?: string | undefined;
+  usdcTokenId: string;
+  ourAccounts: ReadonlySet<string>;
+  baseQuotePriceTinybars: bigint;
+  env?: Record<string, string | undefined> | undefined;
+  intervalMs?: number | undefined;
+}): InProcessMarketLoopHandle {
+  const env = params.env ?? process.env;
+  const network: 'testnet' | 'mainnet' =
+    env['HEDERA_NETWORK']?.trim() === 'mainnet' ? 'mainnet' : 'testnet';
+  const hederaClient = network === 'mainnet' ? Client.forMainnet() : Client.forTestnet();
+  const hcsFeeDest =
+    env['HCS_TOPIC_AGENT_DECISIONS']?.trim() ||
+    env['HCS_TOPIC_COSTS']?.trim() ||
+    params.marketAccountId;
+
+  hederaClient.setOperatorWith(
+    AccountId.fromString(params.marketAccountId),
+    params.signer.getPublicKey('market'),
+    (message) => {
+      const key = params.signer.authorize({
+        requestingService: 'market-loop-operator',
+        reason: 'hedera_operator_tx_fee',
+        role: 'market',
+        txType: hcsFeeDest === params.treasuryAccountId ? 'treasury_sweep' : 'hcs_submit',
+        destination: hcsFeeDest,
+        asset: 'HCS',
+      });
+      return Promise.resolve(key.sign(message));
+    },
+  );
+
+  const topicMap: Record<string, string> = {};
+  for (const [k, envKey] of [
+    ['sales', 'HCS_TOPIC_SALES'],
+    ['orders', 'HCS_TOPIC_ORDERS'],
+    ['fees', 'HCS_TOPIC_FEES'],
+    ['costs', 'HCS_TOPIC_COSTS'],
+    ['forecast-calls', 'HCS_TOPIC_FORECAST_CALLS'],
+    ['agent-decisions', 'HCS_TOPIC_AGENT_DECISIONS'],
+  ] as const) {
+    const val = env[envKey]?.trim();
+    if (val) topicMap[k] = val;
+  }
+
+  const hasSubmitKey = Boolean(env['HCS_SUBMIT_KEY']?.trim());
+  const outboxRelay = hasSubmitKey
+    ? new OutboxRelay({
+        store: new PgOutboxStore(params.writePool),
+        publisher: new HcsPublisher({
+          transport: createSdkHcsTransport(hederaClient, params.signer),
+          storeOversizedPayload: async (hash, payload) => {
+            await params.writePool.query(
+              `INSERT INTO ledger_payloads (hash, json) VALUES ($1, $2::jsonb) ON CONFLICT (hash) DO NOTHING`,
+              [hash, JSON.stringify(payload)],
+            );
+          },
+        }),
+        topicMap,
+      })
+    : null;
+
+  const bounds = resolveMarketAgentBoundsFromEnv(env);
+  const store = new PgMarketStateStore(params.writePool, params.readPool);
+  const controller = new MarketAgentController({
+    mirrorNode: params.mirrorNode,
+    signer: params.signer,
+    store,
+    marketAccountId: params.marketAccountId,
+    treasuryAccountId: params.treasuryAccountId,
+    usdcTokenId: params.usdcTokenId,
+    topics: resolveLedgerTopicMapFromEnv(env),
+    ourAccounts: params.ourAccounts,
+    baseQuotePriceTinybars: params.baseQuotePriceTinybars,
+    bounds,
+    llmConfig: {
+      apiKey: env['LLM_API_KEY'],
+      provider: env['LLM_PROVIDER'],
+      model: env['LLM_MODEL'],
+      cheapModel: env['LLM_CHEAP_MODEL'],
+    },
+    executeSweep: ({ treasuryAccountId, amountTinybars, signer }) =>
+      defaultHederaTreasurySweepExecutor({
+        marketAccountId: params.marketAccountId,
+        treasuryAccountId,
+        amountTinybars,
+        signer,
+        client: hederaClient,
+      }),
+    network,
+  });
+
+  const intervalSec = Number(
+    env['MARKET_LOOP_INTERVAL_SECONDS']?.trim() || String(DEFAULT_MARKET_LOOP_INTERVAL_SECONDS),
+  );
+  const intervalMs =
+    params.intervalMs ??
+    (Number.isFinite(intervalSec) && intervalSec >= 10
+      ? intervalSec * 1000
+      : DEFAULT_MARKET_LOOP_INTERVAL_SECONDS * 1000);
+
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let running = false;
+
+  const runTickOnce = async (): Promise<void> => {
+    if (running) return;
+    running = true;
+    try {
+      if (outboxRelay) {
+        await outboxRelay.runOnce();
+      }
+      await controller.runCycle();
+      if (outboxRelay) {
+        await outboxRelay.runOnce();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Market loop cycle error';
+      process.stderr.write(`[market-loop] ${msg}\n`);
+    } finally {
+      running = false;
+    }
+  };
+
+  return {
+    runTickOnce,
+    start: () => {
+      if (timer !== null) return;
+      void runTickOnce();
+      timer = setInterval(() => {
+        void runTickOnce();
+      }, intervalMs);
+      timer.unref();
+    },
+    stop: () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      hederaClient.close();
+    },
+  };
+}

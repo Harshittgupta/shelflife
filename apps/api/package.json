@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@hiero-ledger/sdk": "^2.91.0",
+    "@shelflife/agents": "workspace:*",
     "@shelflife/hedera": "workspace:*",
     "@shelflife/policy": "workspace:*",
     "@shelflife/pricing": "workspace:*",

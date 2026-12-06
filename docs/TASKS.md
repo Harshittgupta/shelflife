@@ -69,7 +69,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Integration tests verify only code hash is stored, valid code advances handoff, missed deadline triggers Hedera refund or UPI dispute + flag, and disputed orders cannot release funds.
 
 ### §4.12 Market agent treasury controller
-- [ ] Implement deterministic treasury control loop reading balances, trailing 7-day revenue, inference/network costs, and runway, executing ordered actions (cheaper model tier -> reduce non-essential calls -> adjust fee within band and `<= MAX_FEE_BPS` respecting minimum interval and max step) and posting `fees`/`costs` HCS records (`§4.12`).
+- [x] Implement deterministic treasury control loop reading balances, trailing 7-day revenue, inference/network costs, and runway, executing ordered actions (low runway step within band/interval -> low balance floor pause -> surplus sweep to treasury `0.0.11748076` keeping working balance), optional 1-sentence LLM explanation, in-process scheduled `OutboxRelay` + loop, and public read-only `GET /agent/ledger` (`§4.12`).
   - **Acceptance test:** Unit + property tests verify action ordering, fee band + `MAX_FEE_BPS` clamping, minimum interval and maximum step enforcement, and HCS outbox event emission with reason.
 
 ### §4.13 Shop-to-shop trades (optional, build last)

@@ -18,7 +18,14 @@ export interface SaleHcsRecord {
 
 export interface GenericHcsRecord {
   v: 1;
-  type: 'order' | 'fee' | 'cost' | 'forecast_call' | 'agent_decision' | 'system_check';
+  type:
+    | 'order'
+    | 'fee'
+    | 'cost'
+    | 'forecast_call'
+    | 'agent_decision'
+    | 'system_check'
+    | 'ledger_summary';
   outboxId?: number | undefined;
   ts: string;
   [key: string]: unknown;
@@ -116,22 +123,37 @@ export function isCountedLedgerRecord(record: Record<string, unknown>): boolean 
 export interface LedgerTotalsSummary {
   countedRecords: number;
   excludedVerificationRecords: number;
+  excludedInternalRecords: number;
   revenueByAsset: Record<string, bigint>;
   costsByAsset: Record<string, bigint>;
 }
 
-/** Summarize revenue and costs from HCS records while excluding verification/smoke-check rows. */
+/** Summarize revenue and costs from HCS records while excluding verification, snapshot, and internal rows. */
 export function summarizeRevenueAndCosts(
   records: ReadonlyArray<Record<string, unknown>>,
+  ourAccounts?: ReadonlySet<string>,
 ): LedgerTotalsSummary {
   const revenueByAsset: Record<string, bigint> = {};
   const costsByAsset: Record<string, bigint> = {};
   let countedRecords = 0;
   let excludedVerificationRecords = 0;
+  let excludedInternalRecords = 0;
 
   for (const record of records) {
     if (!isCountedLedgerRecord(record)) {
       excludedVerificationRecords += 1;
+      continue;
+    }
+    if (record['type'] === 'ledger_summary') {
+      continue;
+    }
+    const payerAccount = typeof record['payerAccount'] === 'string' ? record['payerAccount'] : '';
+    const isInternal =
+      record['isInternal'] === true ||
+      record['internal'] === true ||
+      (ourAccounts !== undefined && payerAccount !== '' && ourAccounts.has(payerAccount));
+    if (record['type'] === 'forecast_call' && isInternal) {
+      excludedInternalRecords += 1;
       continue;
     }
     countedRecords += 1;
@@ -145,17 +167,18 @@ export function summarizeRevenueAndCosts(
       continue;
     }
     const amount = BigInt(rawAmount);
-    if (record['type'] === 'fee') {
+    if (record['type'] === 'fee' || record['type'] === 'forecast_call') {
       revenueByAsset[asset] = (revenueByAsset[asset] ?? 0n) + amount;
-    } else if (record['type'] === 'forecast_call') {
-      const isInternal = record['isInternal'] === true || record['internal'] === true;
-      if (!isInternal) {
-        revenueByAsset[asset] = (revenueByAsset[asset] ?? 0n) + amount;
-      }
     } else if (record['type'] === 'cost') {
       costsByAsset[asset] = (costsByAsset[asset] ?? 0n) + amount;
     }
   }
 
-  return { countedRecords, excludedVerificationRecords, revenueByAsset, costsByAsset };
+  return {
+    countedRecords,
+    excludedVerificationRecords,
+    excludedInternalRecords,
+    revenueByAsset,
+    costsByAsset,
+  };
 }

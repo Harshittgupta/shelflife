@@ -222,6 +222,9 @@ importers:
       '@hiero-ledger/sdk':
         specifier: ^2.91.0
         version: 2.91.0
+      '@shelflife/agents':
+        specifier: workspace:*
+        version: link:../../packages/agents
       '@shelflife/hedera':
         specifier: workspace:*
         version: link:../../packages/hedera
@@ -257,7 +260,14 @@ importers:
         specifier: ^8.4.1
         version: 8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(tsx@4.23.15)
 
-  packages/agents: {}
+  packages/agents:
+    dependencies:
+      '@hiero-ledger/sdk':
+        specifier: ^2.91.0
+        version: 2.91.0
+      '@shelflife/hedera':
+        specifier: workspace:*
+        version: link:../hedera
 
   packages/ens: {}
 
