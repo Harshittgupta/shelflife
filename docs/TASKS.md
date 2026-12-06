@@ -57,7 +57,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** API test confirms unauthenticated/unpaid request returns `402` with payment instructions, paid request with verified Mirror Node tx returns real-history forecast or low-confidence notice, and `OUR_ACCOUNTS` calls are tagged and excluded from external revenue totals.
 
 ### §4.9 ENS identity (ENSv2 on Sepolia)
-- [ ] Implement ENSv2 subname issuance (`<shop>.<parent>`) on Sepolia via `viem`, setting Hedera address record (per `docs/VERIFIED.md` coin type) and text records (ENSIP-25/26/28/31 records where applicable, payment asset preference, fulfilment rate, completed handoffs, last updated, HCS topic + sequence number), updated every `ENS_UPDATE_EVERY_N_SALES=5` or `ENS_UPDATE_INTERVAL_MINUTES=60` (plus admin-only manual trigger) from live DB + Mirror Node data (`§4.9`).
+- [x] Implement ENSv2 subname setup (`market.<parent>`, `forecast.<parent>`) via `@ensdomains/ensjs/wallet/v2` + `viem` on Sepolia, setting Hedera coin `3030` address records, ENSIP-26 (`agent-context`, `agent-endpoint[x402]`, `agent-capabilities`, `description`), ENSIP-31 ERC-7930 `payment-preference` (`USDC 0.0.429274` + `HBAR` on `hedera:testnet`), HCS topic text records, periodic ledger-to-ENS updater loop (`ENS_UPDATE_INTERVAL_MINUTES`), and public read-only `GET /agents` (`§4.9`). *(Per-shop `<shop>.<parent>` subname issuance on approval remains tied to Step 8 shop onboarding.)*
   - **Acceptance test:** Sepolia integration test + unit tests verify subname resolution, Hedera address record encoding, and batched text record updates citing real HCS sequence numbers.
 
 ### §4.10 Shop onboarding (light)

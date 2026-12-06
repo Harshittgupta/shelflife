@@ -2,6 +2,12 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  createEnsUpdaterLoop,
+  parseEnsConfig,
+  resolveConfiguredEnsAgents,
+  type PublicLedgerSnapshotInput,
+} from '@shelflife/ens';
+import {
   MirrorNodeClient,
   TESTNET_USDC_TOKEN_ID,
   createHederaSignerFromEnv,
@@ -100,6 +106,19 @@ async function start(): Promise<void> {
         })
       : null;
 
+  const ensConfig = parseEnsConfig(process.env);
+  const getAgents = () => resolveConfiguredEnsAgents(ensConfig);
+  const ensLoop = getAgentLedger
+    ? createEnsUpdaterLoop({
+        config: ensConfig,
+        readLedger: async () => (await getAgentLedger()) as unknown as PublicLedgerSnapshotInput,
+        onError: (err) => {
+          const msg = err instanceof Error ? err.message : 'ENS updater cycle error';
+          process.stderr.write(`[ens-updater] ${msg}\n`);
+        },
+      })
+    : null;
+
   const webDistDir = resolve(rootDir, 'apps/web/dist');
   const port = Number(process.env['PORT']?.trim() || '3000');
   const server = createAppServer({
@@ -107,6 +126,7 @@ async function start(): Promise<void> {
     readPool: pools.readPool,
     x402,
     getAgentLedger,
+    getAgents,
     webDistDir: existsSync(webDistDir) ? webDistDir : undefined,
     network,
   });
@@ -114,10 +134,12 @@ async function start(): Promise<void> {
   server.listen(port, '0.0.0.0', () => {
     process.stdout.write(`ShelfLife API listening on 0.0.0.0:${String(port)}\n`);
     marketLoop?.start();
+    ensLoop?.start();
   });
 
   const shutdown = (): void => {
     marketLoop?.stop();
+    ensLoop?.stop();
     server.close(() => {
       void pools.close();
     });

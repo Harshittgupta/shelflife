@@ -81,10 +81,10 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 | `MARKET_X402_MAX_USDC_UNITS` | Optional | Cap for external USDC x402 input |
 | `ESCROW_PAUSED` | Yes | Safety circuit breaker (`false` in normal operation) |
 | `OUR_ACCOUNTS` | Yes | Comma-separated internal Hedera account IDs (excluded from revenue) |
-| `SEPOLIA_RPC_URL` | Later phase | Sepolia RPC endpoint for ENS (optional until ENS sync phase) |
-| `ENS_PARENT_NAME` | Later phase | ENS parent domain on Sepolia |
-| `ENS_UPDATE_EVERY_N_SALES` | Later phase | ENS text-record update cadence |
-| `ENS_UPDATE_INTERVAL_MINUTES` | Later phase | ENS periodic sync cadence |
+| `SEPOLIA_RPC_URL` | Yes (ENS) | Sepolia RPC endpoint for live ENSv2 resolution & updates (disabled cleanly if unset) |
+| `ENS_PARENT_NAME` | Yes (ENS) | ENSv2 parent domain on Sepolia (`shelflife-agents.eth`) |
+| `ENS_UPDATE_EVERY_N_SALES` | `render.yaml` default | ENS text-record update cadence per confirmed sales (`5`) |
+| `ENS_UPDATE_INTERVAL_MINUTES` | Yes (ENS) | Periodic Sepolia ENS ledger-sync cadence in minutes (default `60` if unset) |
 | `LLM_PROVIDER` | Later phase | LLM provider name |
 | `LLM_MODEL` | Later phase | Primary reasoning model |
 | `LLM_CHEAP_MODEL` | Later phase | Light classification model |
@@ -97,3 +97,4 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
    pnpm x402:self-test https://<your-service>.onrender.com
    ```
    Confirm HTTP `200`, the returned deterministic quote, internal `OUR_ACCOUNTS` tagging, and the HashScan transaction link.
+3. Confirm `GET https://<your-service>.onrender.com/agents` returns `200 OK` with resolved `market.<ENS_PARENT_NAME>` and `forecast.<ENS_PARENT_NAME>` ENSv2 identities, Hedera `3030` accounts, ENSIP-26 endpoints, ENSIP-31 payment preferences, and HCS topics (or `agents: []` when `ENS_*` is unset).

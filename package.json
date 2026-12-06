@@ -21,7 +21,8 @@
     "hedera:setup-topics": "tsx packages/hedera/src/setup-topics.ts",
     "hedera:verify-hcs": "tsx packages/hedera/src/publish-verify.ts",
     "hedera:escrow-verify": "tsx packages/escrow/src/live-escrow-verify.ts",
-    "x402:self-test": "tsx apps/api/src/x402/self-test.ts"
+    "x402:self-test": "tsx apps/api/src/x402/self-test.ts",
+    "ens:setup-agents": "tsx packages/ens/src/setup-agents.ts"
   },
   "dependencies": {
     "tsx": "^4.23.15"

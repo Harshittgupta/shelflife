@@ -9,5 +9,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@ensdomains/ensjs": "^5.4.0",
+    "@shelflife/hedera": "workspace:*",
+    "viem": "^2.58.10"
   }
 }

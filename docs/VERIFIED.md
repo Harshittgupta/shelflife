@@ -170,37 +170,46 @@ confidence. Filled in during Phase 2. Anything not listed here must not be used.
 
 - **Question:** Are ENSv2 contracts live on Sepolia for subnames and text records, how do ENSIP-25, ENSIP-26, ENSIP-28, and ENSIP-31 format records, and what is the SLIP-0044 coin type for Hedera?
 - **Answer:**
-  - **ENSv2 on Sepolia (`chainId: 11155111`):** Live and active (`sepolia.app.ens.domains`, `sepolia.explorer.ens.domains`). Official Sepolia deployment addresses in `ensdomains/contracts-v2` (deployed `2026-06-29T05:35:12.452Z`):
+  - **ENSv2 on Sepolia (`chainId: 11155111`, re-verified `2026-12-06`):** Sepolia ENSv2 was redeployed since our initial `2026-12-05` lookup. Live addresses confirmed identically against `https://docs.ens.domains/learn/deployments` and `@ensdomains/ensjs@5.4.0`:
     - `UpgradableUniversalResolverProxy`: `0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe`
-    - `UniversalResolverV2`: `0x85edf8b6b7d4211e2b07aa687506b746357b92cf`
-    - `ETHRegistry`: `0x67b728a792e789a8978b30cf1b3b641f19354b43`
-    - `ETHRegistrar`: `0xa4449a0dd2b83007553d9b1d28b583a46a805a30`
-    - `RootRegistry`: `0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c`
-    - `VerifiableFactory`: `0x118bc31a50d559f7015a8da26d54b3b030cdb70f`
-    - `PublicResolverV2`: `0xd25f66dd4ff61486c2c5c1e6201a23576698d3df`
-  - **Subnames & Resolver ABI:** ENSv2 uses `PermissionedRegistry` (`ERC1155Singleton` + Enhanced Access Control) and dynamically deployed per-name/account `PermissionedResolver` proxies (or a shared resolver like `PublicResolverV2`). Native `PermissionedResolver` setters accept **DNS-encoded names (`bytes`)** (`setText(bytes,string,string)`, `setAddress(bytes,uint256,bytes)`) rather than `bytes32` namehash, and reads go through `UniversalResolver` / ENSIP-10 `resolve(bytes,bytes)`. `ensdomains/ens-cli` is marked an experimental preview (writes unsigned `{to, data, value}` calldata using `viem`), so ShelfLife uses `viem` directly against the Sepolia ENSv2 contracts.
-  - **Hedera coin type (SLIP-0044 / ENSIP-9):** **`3030`** (`HBAR`, `Hedera HBAR`).
-  - **ENSIP-25 / 26 / 28 / 31:**
-    - **ENSIP-25:** Text key `agent-registration[<erc7930-registry>][<agentId>]` set to `"1"` (or non-empty) verifying an on-chain AI agent registry entry. *(ERC-8004 is out of scope for now; ENSIP-25 records are optional and added only if a registry entry exists later.)*
-    - **ENSIP-26:** Text keys `agent-context` (agent description/metadata) and `agent-endpoint[<protocol>]` (e.g., `mcp`, `a2a`, URL value).
-    - **ENSIP-28:** ENSIP-24 data record `account[<erc7930-chain-id>][<index>]` paired with an EIP-712 consent signature from the listed account.
-    - **ENSIP-31:** ENSIP-24 data record `payment-preference` containing concatenated ERC-7930 interoperable asset/chain entries in preference order.
-  - **Human dependency (Owner: Project Lead):** Parent domain `ENS_PARENT_NAME` will be registered on Sepolia ENSv2 (`docs/HUMAN_TASKS.md` task 4), with subregistry/resolver setup confirmed.
+    - `UniversalResolverV2`: `0x24e1d8e068620b647ca097f961a61055f4f42d72`
+    - `UniversalHelper`: `0xd453e5bdb62cc3bea84341b1e306319c8ffd7dfe`
+    - `ETHRegistry`: `0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4`
+    - `ETHRegistrar`: `0xf633e7fc17e2bbe0d0965d18ec1821dcb754a3d3`
+    - `RootRegistry`: `0xb458d6a3a77919449d03e7a6903c26827c1ec43f`
+    - `PublicResolverV2`: `0xdc4a563d00f5c3012b699794eb9e13a561be386f`
+    - `PermissionedResolverImpl`: `0x115eb53f0c60696633855f90b138178fb40b2b2c`
+    - `UserRegistryImpl`: `0x0822d199699f0a9d378617817a1439663234a126`
+    - `VerifiableFactory` (`ensUserRegistryFactory`): `0xda70306c98e97ece36f997a21368e53298572991`
+  - **Parent Name Pre-Check (`2026-12-06`):** `shelflife-agents.eth` resolves to and is owned on-chain on Sepolia `ETHRegistry` by `0x8d3713FBad1A2E40F40de56D37eab09513cb060B` (matching `ENS_OWNER_PRIVATE_KEY`), expiry `1828096320`, resolver `0x898412a2ee395D8f3C1cdcC1Fe3A184e62f3e670` (root roles held by owner wallet), and initial `getNameRegistries` subregistry slot `0x0000000000000000000000000000000000000000` (needs `deploySubregistry` + `setSubregistry` before issuing subnames).
+  - **Subnames & Resolver ABI:** ENSv2 uses `UserRegistry` (`PermissionedRegistry`, deployed per parent via `VerifiableFactory.deployProxy` + linked on `ETHRegistry.setSubregistry`) and `PermissionedResolver` proxies. Native `PermissionedResolver` setters take **DNS-encoded names (`bytes`)**: `setText(bytes,string,string)`, `setAddress(bytes,uint256,bytes)`, and ENSIP-24 `setData(bytes,string,bytes)` (all batchable via `multicall(bytes[])`). ShelfLife uses `@ensdomains/ensjs` (`>= 5.2.5`, `@ensdomains/ensjs/wallet/v2` + `public/v2`) for subregistry/subname/record writes and `viem` (`getEnsAddress`, `getEnsText`, ENSIP-24 `data` via `UniversalResolver`) for live resolution.
+  - **Hedera coin type (SLIP-0044 / ENSIP-9):** **`3030`** (`HBAR`). Verified via `@ensdomains/ensjs` coin encoder: `0.0.11747969` encodes as 20-byte long-zero `0x0000000000000000000000000000000000b34281`; `0.0.11747968` encodes as `0x0000000000000000000000000000000000b34280`.
+  - **Hedera Testnet EVM Chain ID (`eip155`):** `296` (`0x128`), confirmed live from `https://testnet.hashio.io/api` (`eth_chainId`). HTS token `0.0.429274` EVM long-zero address is `0x0000000000000000000000000000000000068cda`.
+  - **ENSIP-25 / 26 / 28 / 31 Exact Keys & Formats:**
+    - **ENSIP-25:** Text key `agent-registration[<erc7930-registry>][<agentId>]` set to `"1"` (optional; omitted until an ERC-8004 registry entry exists).
+    - **ENSIP-26:** Text keys `agent-context` (JSON metadata entry point describing role, network, Hedera account ID, capabilities, and endpoints) and `agent-endpoint[<protocol>]` (URL per protocol, e.g., `agent-endpoint[x402]` = `https://shelflife-w5uc.onrender.com/quote`), plus ENSIP-5 `description` and `agent-capabilities`.
+    - **ENSIP-28:** ENSIP-24 data record `account[<erc7930-chain-id>][<index>]` paired with EIP-712 consent signature (not needed when Hedera address is published directly via SLIP-0044 coin `3030`).
+    - **ENSIP-31:** ENSIP-24 data record key `payment-preference` (`setData(name, 'payment-preference', bytes)`) containing concatenated **ERC-7930 v1** Interoperable Addresses (`E1 || E2`):
+      - USDC (`0.0.429274`) on `eip155:296`: `0x00010000020128140000000000000000000000000000000000068cda` (`28` bytes)
+      - Native HBAR on `eip155:296` (zero-length target address): `0x0001000002012800` (`8` bytes)
+      - Concatenated value (`36` bytes): `0x00010000020128140000000000000000000000000000000000068cda0001000002012800`
+    - **ShelfLife HCS & Market Ledger Text Keys (ENSIP-5, zero PII):** `hcs.topic.fees`, `hcs.topic.costs`, `hcs.topic.forecast-calls`, `hcs.topic.agent-decisions`, `shelflife.revenue.hbar-tinybars`, `shelflife.revenue.usdc-units`, `shelflife.cost.hbar-tinybars`, `shelflife.latest-decision`, `shelflife.last-updated`.
 - **Source URLs:**
   - https://docs.ens.domains/learn/deployments
-  - https://github.com/ensdomains/contracts-v2/tree/main/contracts/deployments/sepolia
   - https://docs.ens.domains/ensv2/overview
   - https://docs.ens.domains/ensv2/subnames
   - https://docs.ens.domains/ensv2/permissioned-registry
+  - https://docs.ens.domains/ensip/5
   - https://docs.ens.domains/ensip/9
+  - https://docs.ens.domains/ensip/24
   - https://docs.ens.domains/ensip/25
   - https://docs.ens.domains/ensip/26
   - https://docs.ens.domains/ensip/28
   - https://docs.ens.domains/ensip/31
-  - https://github.com/ensdomains/ens-cli
+  - https://testnet.hashio.io/api (`eth_chainId` -> `0x128`)
   - https://github.com/satoshilabs/slips/blob/master/slip-0044.md
-- **Date checked:** 2026-12-05
-- **Confidence:** High for Sepolia ENSv2 deployments, coin type `3030`, and ENSIP key formats; note `PermissionedResolver` vs `PublicResolverV2` exact ABI for the registered `ENS_PARENT_NAME` should be verified against the deployed parent's resolver in Phase 12 once task 4 (`ENS_PARENT_NAME`) is complete.
+- **Date checked:** 2026-12-06
+- **Confidence:** High (live Sepolia RPC verification + `@ensdomains/ensjs@5.4.0` contract table + `deploySubregistry` simulation).
 
 ---
 
@@ -298,3 +307,25 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
   - Shopper test probes to Render `/quote`: `0.0.7162784-1796534319-704760694` & `0.0.7162784-1796534328-293482587`
   - Verdict: `doubleChargeDetected: false`, `outcome: "keep_x402_sales_open"` (`salesPaused: false`)
   - HCS `agent-decisions` record (`0.0.11748090`, sequence `1`): `0.0.11747969-1796534453-795212537` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796534453-795212537)
+
+---
+
+## 13. Live ENSv2 Sepolia Agent Identities (`shelflife-agents.eth`)
+
+- **Date verified:** 2026-12-06
+- **Parent Name:** [`shelflife-agents.eth`](https://sepolia.app.ens.domains/shelflife-agents.eth)
+  - Owner Wallet: `0x8d3713FBad1A2E40F40de56D37eab09513cb060B`
+  - Deployed `UserRegistry` Subregistry: `0x1468Ae7f299A9a1b4266f20B3246dDaBC12b3Bc1`
+  - `PermissionedResolver`: `0x898412a2ee395D8f3C1cdcC1Fe3A184e62f3e670`
+- **Setup Transactions (`pnpm ens:setup-agents`, Sepolia):**
+  - Deploy Subregistry (`VerifiableFactory.deployProxy`): [`0x3dd43496...39a1137`](https://sepolia.etherscan.io/tx/0x3dd43496780a36a2c63916a5d09f11fb82a1f998c7e0a1a1a63f2bd3639a1137)
+  - Attach Subregistry (`ETHRegistry.setSubregistry`): [`0x1c405487...6a9c64`](https://sepolia.etherscan.io/tx/0x1c405487c402a2f39ea7221f698a9ad573b1cc2b06f9bf5d70320504f66a9c64)
+  - Create `market.shelflife-agents.eth`: [`0x90c97799...23b65`](https://sepolia.etherscan.io/tx/0x90c977990b80ba9deeec940e2bd2f76762149d1beb679ad63f6f714776223b65)
+  - Set `market` coin `3030` + ENSIP-26 + HCS texts (`multicall`): [`0xac99bc74...c395f`](https://sepolia.etherscan.io/tx/0xac99bc741fc05225878599d3297c32a0cbeaac8324d915a506a1030e554c395f)
+  - Set `market` ENSIP-31 `payment-preference` (`setData`): [`0x7204c6a0...307e58`](https://sepolia.etherscan.io/tx/0x7204c6a079bb3820940ac824537cdab2b6a51bcc4bb5be187977f97256307e58)
+  - Create `forecast.shelflife-agents.eth`: [`0xfe497c59...c2a63`](https://sepolia.etherscan.io/tx/0xfe497c597addcb64f6a814f093379badf458d7f0ec44d1a6cc46a2eb996c2a63)
+  - Set `forecast` coin `3030` + ENSIP-26 + HCS texts (`multicall`): [`0x6401c8c3...f55d78`](https://sepolia.etherscan.io/tx/0x6401c8c344860f16b0faa1edba9b24983f8a505f4ef72cc04f40d3260ef55d78)
+  - Set `forecast` ENSIP-31 `payment-preference` (`setData`): [`0x3ce16535...5c48ed`](https://sepolia.etherscan.io/tx/0x3ce165358723d9f9d8f57d4aa229aa1fc9f2c2110553c528cd2b6b88245c48ed)
+- **Live `viem` Resolution Confirmed:**
+  - [`market.shelflife-agents.eth`](https://sepolia.app.ens.domains/market.shelflife-agents.eth) -> coin `3030` = `0x0000000000000000000000000000000000b34281` (`0.0.11747969`), `agent-endpoint[x402]` = `https://shelflife-w5uc.onrender.com/quote`, `payment-preference` = `USDC 0.0.429274` + native `HBAR` on `eip155:296`, HCS topics `0.0.11748086`, `0.0.11748088`, `0.0.11748089`, `0.0.11748090`.
+  - [`forecast.shelflife-agents.eth`](https://sepolia.app.ens.domains/forecast.shelflife-agents.eth) -> coin `3030` = `0x0000000000000000000000000000000000b34280` (`0.0.11747968`), same ENSIP-26 endpoint, ENSIP-31 preferences, and HCS topics.

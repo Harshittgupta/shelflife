@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
+import type { ResolvedEnsAgentsResult } from '@shelflife/ens';
 import type { Pool } from 'pg';
 import {
   InventoryError,
@@ -32,6 +33,7 @@ export interface AppServerOptions {
   readPool: Pool;
   x402?: X402Service | undefined;
   getAgentLedger?: (() => Promise<Record<string, unknown>>) | undefined;
+  getAgents?: (() => Promise<ResolvedEnsAgentsResult>) | undefined;
   webDistDir?: string | undefined;
   network?: string | undefined;
   nowMs?: (() => number) | undefined;
@@ -149,6 +151,14 @@ export function createAppServer(options: AppServerOptions): Server {
           }
           const ledger = await options.getAgentLedger();
           sendJson(res, 200, ledger, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/agents') {
+          const result: ResolvedEnsAgentsResult = options.getAgents
+            ? await options.getAgents()
+            : { configured: false, network: 'sepolia', parentName: null, agents: [] };
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
           return;
         }
 

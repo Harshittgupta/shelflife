@@ -136,7 +136,7 @@ services:
       - key: ENS_OWNER_PRIVATE_KEY
         sync: false
       - key: ENS_UPDATE_EVERY_N_SALES
-        sync: false
+        value: '5'
       - key: ENS_UPDATE_INTERVAL_MINUTES
         sync: false
       - key: LLM_PROVIDER
