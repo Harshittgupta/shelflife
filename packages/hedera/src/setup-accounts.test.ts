@@ -7,6 +7,7 @@ import {
   parseEnvContent,
   provisionTestnetAccountsInEnvFile,
 } from './setup-accounts.js';
+import { fundBuyerAccount, parseHbarToTinybars } from './fund-buyer.js';
 
 const tempDirs: string[] = [];
 
@@ -128,5 +129,48 @@ describe('hedera testnet account setup script', () => {
   it('preserves formatting and appends missing keys in applyEnvUpdates', () => {
     const out = applyEnvUpdates('# header\nFOO=bar\n', { FOO: 'baz', NEW_KEY: '123' });
     expect(out).toBe('# header\nFOO=baz\nNEW_KEY=123\n');
+  });
+
+  it('fundBuyerAccount refuses non-testnet networks, transfers exact tinybars, and never exposes keys', async () => {
+    expect(parseHbarToTinybars('300')).toBe(30_000_000_000n);
+    expect(() => parseHbarToTinybars('0')).toThrow();
+    expect(() => parseHbarToTinybars('-5')).toThrow();
+
+    await expect(
+      fundBuyerAccount({
+        env: {
+          HEDERA_NETWORK: 'mainnet',
+          HEDERA_OPERATOR_ACCOUNT_ID: '0.0.100',
+          HEDERA_OPERATOR_PRIVATE_KEY: 'secret-key-must-never-appear',
+          BUYER_AGENT_ACCOUNT_ID: '0.0.200',
+        },
+        hbarAmount: '300',
+        submitTransfer: () => Promise.resolve('0.0.100@1796500000.000000001'),
+      }),
+    ).rejects.toThrow(/HEDERA_NETWORK must be "testnet"/);
+
+    const res = await fundBuyerAccount({
+      env: {
+        HEDERA_NETWORK: 'testnet',
+        HEDERA_OPERATOR_ACCOUNT_ID: '0.0.11733219',
+        HEDERA_OPERATOR_PRIVATE_KEY: 'secret-key-must-never-appear',
+        BUYER_AGENT_ACCOUNT_ID: '0.0.11747967',
+      },
+      hbarAmount: '300',
+      submitTransfer: ({ tinybars, operatorAccountId, buyerAccountId }) => {
+        expect(operatorAccountId).toBe('0.0.11733219');
+        expect(buyerAccountId).toBe('0.0.11747967');
+        expect(tinybars).toBe(30_000_000_000n);
+        return Promise.resolve('0.0.11733219@1796568900.123456789');
+      },
+    });
+
+    expect(res.transactionId).toBe('0.0.11733219-1796568900-123456789');
+    expect(res.hashscanUrl).toBe(
+      'https://hashscan.io/testnet/transaction/0.0.11733219-1796568900-123456789',
+    );
+    expect(JSON.stringify({ ...res, tinybars: res.tinybars.toString() })).not.toContain(
+      'secret-key-must-never-appear',
+    );
   });
 });

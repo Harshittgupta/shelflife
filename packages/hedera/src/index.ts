@@ -1,4 +1,5 @@
 export * from './alerts.js';
+export * from './fund-buyer.js';
 export * from './mirror.js';
 export * from './publisher.js';
 export * from './records.js';
