@@ -360,3 +360,20 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
   - Escrow `0.0.11750040` release fee (`116,986` tinybars): `0.0.11747969-1796496086-232643609` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496086-232643609)
 - **Full Mirror Node Costs (`1,228,405,220` tinybars = `12.28405220 HBAR`):** `1,227,742,959` successful tx debits + `662,261` failed `INSUFFICIENT_PAYER_BALANCE` `TOKENASSOCIATE` (`0.0.11747969-1796495897-011500290`). *(Previous 1.71 HBAR figure came from 100-tx / 200-HCS-message pagination truncation; raised to 2,500 records).*
 - **Equation Check:** `0 + 2,000,000,000 + 94,000,000 + 233,972 + 104,000,000 − 1,228,405,220 = 969,828,752` tinybars === current balance (`9.69828752 HBAR`), **difference = `0`**.
+
+---
+
+## 15. External Audit Finding & x402 `payment-identifier` Idempotent Replay Fix (`/quote`)
+
+- **Date verified:** 2026-12-06
+- **Finding:** Another team's external shopper service (`0.0.11644776` paid `104,000,000` tinybars HBAR on `0.0.7162784-1796538786-176476998`) reported `/quote` was `"not retry-safe"`. Root cause in [apps/api/src/x402/service.ts](file:///c:/Users/crevadek/Desktop/ETHAsync/apps/api/src/x402/service.ts): retrying `/quote` with an already-redeemed `PAYMENT-SIGNATURE` / proof returned `402 Payment Required` (`reason: "reused_proof"`, `error: "Payment proof has already been redeemed"`), causing compliant retry flows to fail or re-pay.
+- **Official x402 `payment-identifier` Spec:**
+  - **Source URL:** https://github.com/coinbase/x402/blob/main/specs/extensions/payment_identifier.md (raw spec: https://raw.githubusercontent.com/coinbase/x402/main/specs/extensions/payment_identifier.md)
+  - Confirmed extension schema under `PaymentRequired.extensions["payment-identifier"]` (`info: { required: false }`, `schema.properties.id` 16–128 chars `[a-zA-Z0-9_-]`) echoed by client in `PaymentPayload.extensions["payment-identifier"].info.id`, returning cached `200` on matching payload/request and `409 Conflict` when reused with different parameters.
+- **Fix Applied (commit `f34e204e585e05371f221e62b09949930af6f69c`):**
+  - Migration `0009_x402_idempotent_replay`: persists `response_status`, `response_body`, `response_headers`, `settlement_tx_id`, and `idempotency_key` in `x402_payment_proofs` atomically with `forecast_call_paid` outbox events.
+  - Per-proof concurrency lock (`withProofLocks` on `tx:<txId>` and `idemp:<endpoint>:<key>`) serializes concurrent duplicate retries so facilitator `verify`/`settle` runs at most once; matching retries return the stored `200` body and `PAYMENT-RESPONSE` header unchanged; parameter mismatches return `409 Conflict`.
+  - Accepts optional `Idempotency-Key` header and advertises/validates x402 `payment-identifier`.
+- **HCS `agent-decisions` Entry (`0.0.11748090`, sequence `13`):**
+  - Reason logged: `"external audit reported /quote not retry-safe; fixed with idempotent replay"` with `commitHash: "f34e204e585e05371f221e62b09949930af6f69c"`
+  - Transaction: `0.0.11747969-1796560812-095542399` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796560812-095542399)
