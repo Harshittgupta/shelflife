@@ -69,6 +69,11 @@ export interface UsdLedgerEstimate {
   outsideRevenueUsd: string;
   costsUsd: string;
   netUsd: string;
+  demoOperatingRevenueUsd: string;
+  demoOperatingCostsUsd: string;
+  demoOperatingNetUsd: string;
+  revenuePerPaidCallUsd: string | null;
+  operatingCostPerPaidCallUsd: string | null;
 }
 
 /**
@@ -99,20 +104,45 @@ export function formatMicroUsd(microUsd: bigint, decimals = 2): string {
   return `${negative ? '-' : ''}$${whole.toString()}.${frac}`;
 }
 
-/** Compute an estimated USD summary (USDC = $1, HBAR via Mirror Node rate) alongside native figures. */
+/** Convert an HBAR + USDC base-unit asset map to signed integer micro-USD. */
+export function sumAssetsToMicroUsd(
+  byAsset: Record<string, bigint>,
+  rate: MirrorExchangeRate,
+): bigint {
+  const hbarMicro = tinybarsToMicroUsd(byAsset['HBAR'] ?? 0n, rate);
+  const usdcMicro = byAsset['USDC'] ?? 0n; // 1 USDC = 1_000_000 base units = $1.00
+  return hbarMicro + usdcMicro;
+}
+
+/** Compute estimated USD ledger summaries and per-call unit economics (USDC = $1, HBAR via Mirror Node rate). */
 export function computeLedgerUsdEstimate(params: {
   revenueByAsset: Record<string, bigint>;
   costsByAsset: Record<string, bigint>;
+  demoRevenueByAsset?: Record<string, bigint> | undefined;
+  demoOperatingCostsByAsset?: Record<string, bigint> | undefined;
+  demoPaidCallsCount?: number | undefined;
   rate: MirrorExchangeRate;
 }): UsdLedgerEstimate {
-  const sumMicro = (byAsset: Record<string, bigint>): bigint => {
-    const hbarMicro = tinybarsToMicroUsd(byAsset['HBAR'] ?? 0n, params.rate);
-    const usdcMicro = byAsset['USDC'] ?? 0n; // 1 USDC = 1_000_000 base units = $1.00
-    return hbarMicro + usdcMicro;
-  };
-  const outsideRevenueMicroUsd = sumMicro(params.revenueByAsset);
-  const costsMicroUsd = sumMicro(params.costsByAsset);
+  const outsideRevenueMicroUsd = sumAssetsToMicroUsd(params.revenueByAsset, params.rate);
+  const costsMicroUsd = sumAssetsToMicroUsd(params.costsByAsset, params.rate);
   const netMicroUsd = outsideRevenueMicroUsd - costsMicroUsd;
+
+  const demoRevMicro = sumAssetsToMicroUsd(
+    params.demoRevenueByAsset ?? params.revenueByAsset,
+    params.rate,
+  );
+  const demoOpCostMicro = sumAssetsToMicroUsd(
+    params.demoOperatingCostsByAsset ?? params.costsByAsset,
+    params.rate,
+  );
+  const demoNetMicro = demoRevMicro - demoOpCostMicro;
+
+  const paidCalls = params.demoPaidCallsCount ?? 0;
+  const revenuePerPaidCallUsd =
+    paidCalls > 0 ? formatMicroUsd(demoRevMicro / BigInt(paidCalls), 3) : null;
+  const operatingCostPerPaidCallUsd =
+    paidCalls > 0 ? formatMicroUsd(demoOpCostMicro / BigInt(paidCalls), 3) : null;
+
   const oneHbarMicro = tinybarsToMicroUsd(TINYBARS_PER_HBAR, params.rate);
   const hbarWhole = oneHbarMicro / 1_000_000n;
   const hbarFrac = (oneHbarMicro % 1_000_000n).toString().padStart(6, '0').slice(0, 4);
@@ -128,6 +158,11 @@ export function computeLedgerUsdEstimate(params: {
     outsideRevenueUsd: formatMicroUsd(outsideRevenueMicroUsd),
     costsUsd: formatMicroUsd(costsMicroUsd),
     netUsd: formatMicroUsd(netMicroUsd),
+    demoOperatingRevenueUsd: formatMicroUsd(demoRevMicro),
+    demoOperatingCostsUsd: formatMicroUsd(demoOpCostMicro),
+    demoOperatingNetUsd: formatMicroUsd(demoNetMicro),
+    revenuePerPaidCallUsd,
+    operatingCostPerPaidCallUsd,
   };
 }
 

@@ -11,10 +11,13 @@ import {
 } from '@shelflife/hedera';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_DEMO_PERIOD_START,
   DEFAULT_MARKET_AGENT_BOUNDS,
+  KNOWN_SETUP_TESTING_TX_IDS,
   MARKET_AGENT_ALLOWED_TOOLS,
   MARKET_EXPLAINER_PROMPT_VERSION,
   MarketAgentController,
+  classifyLedgerCostKind,
   evaluateMarketAgentCycle,
   explainMarketDecision,
   readMarketLedgerFromHedera,
@@ -707,12 +710,107 @@ describe('MarketAgent deterministic treasury controller (§4.3, §4.12)', () => 
     expect(snap.capital.capitalTinybars).toBe(2_000_000_000n);
     expect(snap.capital.internalSelfTestTinybars).toBe(94_000_000n);
     expect(snap.capital.escrowReturnsTinybars).toBe(200_000n);
+    expect(snap.capital.postDemoTopUpsDetected).toBe(false);
     expect(snap.revenueByAsset['HBAR']).toBe(104_000_000n);
     expect(snap.revenueByAsset['USDC']).toBe(100_000n);
     expect(snap.costsByAsset['HBAR']).toBe(100_600_000n);
+    expect(snap.setupTestingCostsByAsset['HBAR']).toBe(600_000n);
+    expect(snap.operatingCostsByAsset['HBAR']).toBe(100_000_000n);
+    expect(snap.demoPeriod.paidCallsCount).toBe(2);
+    expect(snap.demoPeriod.operatingNetByAsset['HBAR']).toBe(4_000_000n); // 104M - 100M
     expect(snap.reconciliation.differenceTinybars).toBe(0n);
     expect(snap.reconciliation.reconciled).toBe(true);
     expect(snap.usdEstimate?.hbarPriceUsd).toBe('0.0500');
     expect(snap.usdEstimate?.outsideRevenueUsd).toBe('$0.15'); // 1.04*0.05 ($0.052) + $0.10 = $0.152 -> $0.15
+    expect(snap.usdEstimate?.revenuePerPaidCallUsd).toBe('$0.076'); // 152,000 microUsd / 2 = 76,000 -> $0.076
+    expect(snap.usdEstimate?.operatingCostPerPaidCallUsd).toBe('$0.025'); // 50,000 microUsd / 2 -> $0.025
+  });
+
+  it('classifies setup/testing vs operating costs per §4.14 and flags post-DEMO_PERIOD_START top-ups', async () => {
+    const demoMs = Date.parse(DEFAULT_DEMO_PERIOD_START);
+
+    // Failed dev tx -> setup_testing even if timestamp >= demoMs
+    expect(
+      classifyLedgerCostKind({
+        txId: '0.0.11747969-1796540000-000000001',
+        txResult: 'INSUFFICIENT_PAYER_BALANCE',
+        timestampMs: demoMs + 60_000,
+        demoPeriodStartMs: demoMs,
+      }),
+    ).toBe('setup_testing');
+
+    // Known verification tx ID or system_check / hcs_relay_smoke_check -> setup_testing
+    const [knownSetupTx] = [...KNOWN_SETUP_TESTING_TX_IDS];
+    expect(
+      classifyLedgerCostKind({
+        txId: knownSetupTx,
+        txResult: 'SUCCESS',
+        timestampMs: demoMs + 60_000,
+        demoPeriodStartMs: demoMs,
+      }),
+    ).toBe('setup_testing');
+    expect(
+      classifyLedgerCostKind({
+        txResult: 'SUCCESS',
+        recordType: 'system_check',
+        timestampMs: demoMs + 60_000,
+        demoPeriodStartMs: demoMs,
+      }),
+    ).toBe('setup_testing');
+
+    // Post-demo shopper_test, network_fee, and real escrow_create -> operating
+    expect(
+      classifyLedgerCostKind({
+        txId: '0.0.11727236-1796534320-953428010',
+        txResult: 'SUCCESS',
+        category: 'shopper_test',
+        timestampMs: demoMs + 60_000,
+        demoPeriodStartMs: demoMs,
+      }),
+    ).toBe('operating');
+    expect(
+      classifyLedgerCostKind({
+        txId: '0.0.11747969-1796540000-000000002',
+        txResult: 'SUCCESS',
+        category: 'escrow_create',
+        timestampMs: demoMs + 120_000,
+        demoPeriodStartMs: demoMs,
+      }),
+    ).toBe('operating');
+
+    // Verify a post-DEMO_PERIOD_START OUR_ACCOUNTS top-up is flagged on snapshot.capital
+    const postTopUpSec = Math.floor((demoMs + 60_000) / 1000);
+    const snapWithPostTopUp = await readMarketLedgerFromHedera({
+      mirrorNode: {
+        fetchAccountBalance: () =>
+          Promise.resolve({ account: '0.0.11747969', balance: 500_000_000, tokens: [] }),
+        fetchTopicMessages: () => Promise.resolve([]),
+        fetchAccountTransactions: () =>
+          Promise.resolve([
+            {
+              transaction_id: `0.0.11733219-${String(postTopUpSec)}-000000001`,
+              consensus_timestamp: `${String(postTopUpSec)}.000000001`,
+              result: 'SUCCESS',
+              name: 'CRYPTOTRANSFER',
+              transfers: [
+                { account: '0.0.11733219', amount: -500_020_000 },
+                { account: '0.0.11747969', amount: 500_000_000 },
+              ],
+            },
+          ]),
+      },
+      marketAccountId: '0.0.11747969',
+      usdcTokenId: TESTNET_USDC_TOKEN_ID,
+      topics: {},
+      ourAccounts: new Set(['0.0.11733219', '0.0.11747969']),
+      demoPeriodStartMs: demoMs,
+    });
+
+    expect(snapWithPostTopUp.capital.postDemoTopUpsDetected).toBe(true);
+    expect(snapWithPostTopUp.capital.postDemoTopUpTinybars).toBe(500_000_000n);
+    expect(snapWithPostTopUp.capital.postDemoTopUpTxIds).toEqual([
+      `0.0.11733219-${String(postTopUpSec)}-000000001`,
+    ]);
+    expect(snapWithPostTopUp.reconciliation.differenceTinybars).toBe(0n);
   });
 });

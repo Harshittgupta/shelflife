@@ -413,8 +413,12 @@ reflect conservative prototype settings (not regulatory advice):
 10. **Environment config:** All variable names in `.env.example` (empty values
     only) follow these unit-explicit names plus `DATABASE_READ_URL`, `PORT`,
     `VITE_API_URL`, `MARKET_X402_INPUT_URL`, `MARKET_X402_MAX_USDC_UNITS`,
-    `RAIL_B_MIN_ORDER_PAISE`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet photos are
+    `RAIL_B_MIN_ORDER_PAISE`, `DEMO_PERIOD_START`, `LLM_MODEL`, and `LLM_CHEAP_MODEL`. (No `UPLOAD_DIR`—packet photos are
     stored in Postgres.)
+11. **Ledger cost classification & demo period (`DEMO_PERIOD_START=2026-12-06T05:00:00Z`):**
+    - **`setup/testing` costs:** Failed transactions (`result !== 'SUCCESS'`) during development/testing; `system_check` and `hcs_relay_smoke_check` verification records; known setup/verification script tx IDs (e.g., `hedera:escrow-verify` runs `0.0.11749999`, `0.0.11750040`, `0.0.11750047`); and any pre-`DEMO_PERIOD_START` setup/bootstrap transaction fees.
+    - **`operating` costs:** Successful operational transactions at or after `DEMO_PERIOD_START` not flagged as verification/setup: external `shopper_test` input purchases, HCS logging (`CONSENSUSSUBMITMESSAGE` / `network_fee`) of paid calls and agent decisions, real-order escrow setup (`escrow_create`), and normal operational debits.
+    - **Capital separation & reconciliation:** Transfers from `OUR_ACCOUNTS` (`seed` and `top_up`) are tracked strictly as capital, never revenue; any `OUR_ACCOUNTS` top-up occurring at or after `DEMO_PERIOD_START` is flagged in `/agent/ledger` and the dashboard. Reconciled books maintain `start + capital + internalSelfTest + escrowReturns + outsideRevenue − (setupTestingCosts + operatingCosts) − sweeps = currentBalance` (`differenceTinybars === 0`).
 
 ## 5. Core data model
 

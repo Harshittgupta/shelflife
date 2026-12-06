@@ -15,6 +15,7 @@ import {
 } from '@shelflife/hedera';
 import {
   createInProcessMarketLoop,
+  parseDemoPeriodStartMs,
   readPublicAgentLedger,
   resolveLedgerTopicMapFromEnv,
 } from './agents/market-runner.js';
@@ -78,6 +79,7 @@ async function start(): Promise<void> {
       })
     : undefined;
 
+  const demoPeriodStartMs = parseDemoPeriodStartMs(process.env['DEMO_PERIOD_START']);
   const getAgentLedger = marketAccountId
     ? () =>
         readPublicAgentLedger({
@@ -88,6 +90,7 @@ async function start(): Promise<void> {
           topics,
           ourAccounts,
           network,
+          demoPeriodStartMs,
         })
     : undefined;
 

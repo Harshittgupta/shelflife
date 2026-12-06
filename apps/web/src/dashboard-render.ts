@@ -19,6 +19,7 @@ export interface MirrorInflowTransferView {
   category: string;
   fromAccounts: string[];
   amountTinybars: string;
+  afterDemoStart?: boolean | undefined;
 }
 
 export interface AgentLedgerResponse {
@@ -41,14 +42,28 @@ export interface AgentLedgerResponse {
     excludedInternalRecords: number;
     revenueByAsset: Record<string, string>;
     costsByAsset: Record<string, string>;
+    setupTestingCostsByAsset?: Record<string, string> | undefined;
+    operatingCostsByAsset?: Record<string, string> | undefined;
     trailing7dRevenueByAsset: Record<string, string>;
     trailing7dCostsByAsset: Record<string, string>;
   };
+  demoPeriod?:
+    | {
+        demoPeriodStart: string;
+        paidCallsCount: number;
+        revenueByAsset: Record<string, string>;
+        operatingCostsByAsset: Record<string, string>;
+        operatingNetByAsset: Record<string, string>;
+      }
+    | undefined;
   capital?:
     | {
         capitalTinybars: string;
         internalSelfTestTinybars: string;
         escrowReturnsTinybars: string;
+        postDemoTopUpTinybars?: string | undefined;
+        postDemoTopUpsDetected?: boolean | undefined;
+        postDemoTopUpTxIds?: string[] | undefined;
         transfers: MirrorInflowTransferView[];
       }
     | undefined;
@@ -79,6 +94,11 @@ export interface AgentLedgerResponse {
         outsideRevenueUsd: string;
         costsUsd: string;
         netUsd: string;
+        demoOperatingRevenueUsd?: string | undefined;
+        demoOperatingCostsUsd?: string | undefined;
+        demoOperatingNetUsd?: string | undefined;
+        revenuePerPaidCallUsd?: string | null | undefined;
+        operatingCostPerPaidCallUsd?: string | null | undefined;
       }
     | null
     | undefined;
@@ -274,6 +294,13 @@ function renderBooksSection(state: DashboardViewState['ledgerState']): string {
   return `<section class="card" aria-label="Market agent books">
     <h2>Market Agent Books</h2>
     <div class="stat-sub">Last updated (latest HCS record): <strong>${escHtml(lastUpdated)}</strong> · Source: <code>${escHtml(d.source)}</code></div>
+    ${
+      d.capital?.postDemoTopUpsDetected
+        ? `<p class="status error"><strong>Warning — post-demo capital top-up detected:</strong> ${escHtml(formatFixedUnits(d.capital.postDemoTopUpTinybars ?? '0', 8))} HBAR (${escHtml((d.capital.postDemoTopUpTxIds ?? []).join(', '))}) received from OUR_ACCOUNTS after demo start.</p>`
+        : d.demoPeriod
+          ? `<p class="status">Capital status: pre-demo seed + one-time top-up only — 0 top-ups from OUR_ACCOUNTS since ${escHtml(d.demoPeriod.demoPeriodStart)}.</p>`
+          : ''
+    }
     <div class="grid-2">
       <div class="stat">
         <div class="stat-label">Market Agent Balance</div>
@@ -285,22 +312,36 @@ function renderBooksSection(state: DashboardViewState['ledgerState']): string {
         <div class="stat-value">${d.treasuryAccount ? `${escHtml(formatFixedUnits(d.treasuryAccount.balanceTinybars, 8))} HBAR` : 'Unconfigured'}</div>
         <div class="stat-sub">${d.treasuryAccount ? `${escHtml(d.treasuryAccount.balanceTinybars)} tinybars · <a href="${escHtml(d.treasuryAccount.hashscanUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(d.treasuryAccount.accountId)}</a>` : '—'}</div>
       </div>
+      ${
+        d.demoPeriod
+          ? `<div class="stat">
+              <div class="stat-label">Demo-Period Operating P&amp;L (Since ${escHtml(d.demoPeriod.demoPeriodStart)})</div>
+              <div class="stat-value">Net: ${escHtml(formatNetSummary(d.demoPeriod.revenueByAsset, d.demoPeriod.operatingCostsByAsset))}</div>
+              <div class="stat-sub">Outside Revenue: ${escHtml(formatAssetSummary(d.demoPeriod.revenueByAsset))} · Operating Costs: ${escHtml(formatAssetSummary(d.demoPeriod.operatingCostsByAsset))}${d.usdEstimate?.demoOperatingNetUsd ? ` · Estimated USD Net: <strong>${escHtml(d.usdEstimate.demoOperatingNetUsd)}</strong> (Rev ${escHtml(d.usdEstimate.demoOperatingRevenueUsd ?? '')} − Op Costs ${escHtml(d.usdEstimate.demoOperatingCostsUsd ?? '')})` : ''}</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">Unit Economics (${escHtml(String(d.demoPeriod.paidCallsCount))} Outside Paid Calls)</div>
+              <div class="stat-value">${d.usdEstimate?.revenuePerPaidCallUsd ? `Rev/call ${escHtml(d.usdEstimate.revenuePerPaidCallUsd)} · Op cost/call ${escHtml(d.usdEstimate.operatingCostPerPaidCallUsd ?? '—')}` : `${escHtml(String(d.demoPeriod.paidCallsCount))} calls`}</div>
+              <div class="stat-sub">USD estimates (USDC = $${escHtml(d.usdEstimate?.usdcAssumedUsd ?? '1.00')}${d.usdEstimate ? `, HBAR ≈ $${escHtml(d.usdEstimate.hbarPriceUsd)} via Mirror Node` : ''})</div>
+            </div>`
+          : ''
+      }
       <div class="stat">
-        <div class="stat-label">Outside Revenue (Excludes Internal)</div>
+        <div class="stat-label">All-Time Outside Revenue (Excludes Internal)</div>
         <div class="stat-value">${escHtml(formatAssetSummary(d.totals.revenueByAsset))}</div>
         <div class="stat-sub">Trailing 7d: ${escHtml(formatAssetSummary(d.totals.trailing7dRevenueByAsset))} · Excluded internal calls: ${escHtml(String(d.totals.excludedInternalRecords))}${d.usdEstimate ? ` · Estimate: ${escHtml(d.usdEstimate.outsideRevenueUsd)}` : ''}</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Operational Costs &amp; Net</div>
+        <div class="stat-label">All-Time Costs (Setup/Testing + Operating)</div>
         <div class="stat-value">${escHtml(formatAssetSummary(d.totals.costsByAsset))}</div>
-        <div class="stat-sub">Net: ${escHtml(formatNetSummary(d.totals.revenueByAsset, d.totals.costsByAsset))}${d.usdEstimate ? ` · Estimated USD Net: <strong>${escHtml(d.usdEstimate.netUsd)}</strong> (estimate: USDC = $${escHtml(d.usdEstimate.usdcAssumedUsd)}, HBAR ≈ $${escHtml(d.usdEstimate.hbarPriceUsd)} via Mirror Node)` : ''}</div>
+        <div class="stat-sub">${d.totals.setupTestingCostsByAsset || d.totals.operatingCostsByAsset ? `Setup/testing: ${escHtml(formatAssetSummary(d.totals.setupTestingCostsByAsset ?? {}))} · Operating: ${escHtml(formatAssetSummary(d.totals.operatingCostsByAsset ?? {}))}` : `Net: ${escHtml(formatNetSummary(d.totals.revenueByAsset, d.totals.costsByAsset))}`}${d.usdEstimate ? ` · All-time USD Net Est: <strong>${escHtml(d.usdEstimate.netUsd)}</strong>` : ''}</div>
       </div>
       ${
         d.capital
           ? `<div class="stat">
-              <div class="stat-label">Capital from Our Accounts</div>
+              <div class="stat-label">Capital from Our Accounts (Seed + Top-Up)</div>
               <div class="stat-value">${escHtml(formatFixedUnits(d.capital.capitalTinybars, 8))} HBAR</div>
-              <div class="stat-sub">${escHtml(d.capital.capitalTinybars)} tinybars (seed + top-ups, separate from revenue) · Internal self-tests: ${escHtml(formatFixedUnits(d.capital.internalSelfTestTinybars, 8))} HBAR · Escrow returns: ${escHtml(formatFixedUnits(d.capital.escrowReturnsTinybars, 8))} HBAR</div>
+              <div class="stat-sub">${escHtml(d.capital.capitalTinybars)} tinybars (capital, not revenue) · Internal self-tests: ${escHtml(formatFixedUnits(d.capital.internalSelfTestTinybars, 8))} HBAR · Escrow returns: ${escHtml(formatFixedUnits(d.capital.escrowReturnsTinybars, 8))} HBAR</div>
             </div>`
           : ''
       }

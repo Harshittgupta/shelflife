@@ -3,6 +3,7 @@ import {
   DEFAULT_MARKET_AGENT_BOUNDS,
   MarketAgentController,
   defaultHederaTreasurySweepExecutor,
+  parseDemoPeriodStartMs,
   readMarketLedgerFromHedera,
   type LedgerTopicMap,
   type MarketAgentBounds,
@@ -338,6 +339,7 @@ export async function readPublicAgentLedger(params: {
   topics: LedgerTopicMap;
   ourAccounts: ReadonlySet<string>;
   network?: 'testnet' | 'mainnet' | undefined;
+  demoPeriodStartMs?: number | undefined;
 }): Promise<Record<string, unknown>> {
   const network = params.network ?? 'testnet';
   const snapshot = await readMarketLedgerFromHedera(params);
@@ -365,13 +367,25 @@ export async function readPublicAgentLedger(params: {
       excludedInternalRecords: snapshot.excludedInternalRecords,
       revenueByAsset: serializeBigIntRecord(snapshot.revenueByAsset),
       costsByAsset: serializeBigIntRecord(snapshot.costsByAsset),
+      setupTestingCostsByAsset: serializeBigIntRecord(snapshot.setupTestingCostsByAsset),
+      operatingCostsByAsset: serializeBigIntRecord(snapshot.operatingCostsByAsset),
       trailing7dRevenueByAsset: serializeBigIntRecord(snapshot.trailingRevenueByAsset),
       trailing7dCostsByAsset: serializeBigIntRecord(snapshot.trailingCostsByAsset),
+    },
+    demoPeriod: {
+      demoPeriodStart: snapshot.demoPeriod.demoPeriodStart,
+      paidCallsCount: snapshot.demoPeriod.paidCallsCount,
+      revenueByAsset: serializeBigIntRecord(snapshot.demoPeriod.revenueByAsset),
+      operatingCostsByAsset: serializeBigIntRecord(snapshot.demoPeriod.operatingCostsByAsset),
+      operatingNetByAsset: serializeBigIntRecord(snapshot.demoPeriod.operatingNetByAsset),
     },
     capital: {
       capitalTinybars: snapshot.capital.capitalTinybars.toString(),
       internalSelfTestTinybars: snapshot.capital.internalSelfTestTinybars.toString(),
       escrowReturnsTinybars: snapshot.capital.escrowReturnsTinybars.toString(),
+      postDemoTopUpTinybars: snapshot.capital.postDemoTopUpTinybars.toString(),
+      postDemoTopUpsDetected: snapshot.capital.postDemoTopUpsDetected,
+      postDemoTopUpTxIds: snapshot.capital.postDemoTopUpTxIds,
       transfers: snapshot.capital.transfers.map((t) => ({
         txId: t.txId,
         hashscanUrl: t.hashscanUrl,
@@ -380,6 +394,7 @@ export async function readPublicAgentLedger(params: {
         category: t.category,
         fromAccounts: t.fromAccounts,
         amountTinybars: t.amountTinybars.toString(),
+        afterDemoStart: t.afterDemoStart,
       })),
     },
     reconciliation: {
@@ -407,11 +422,18 @@ export async function readPublicAgentLedger(params: {
           outsideRevenueUsd: snapshot.usdEstimate.outsideRevenueUsd,
           costsUsd: snapshot.usdEstimate.costsUsd,
           netUsd: snapshot.usdEstimate.netUsd,
+          demoOperatingRevenueUsd: snapshot.usdEstimate.demoOperatingRevenueUsd,
+          demoOperatingCostsUsd: snapshot.usdEstimate.demoOperatingCostsUsd,
+          demoOperatingNetUsd: snapshot.usdEstimate.demoOperatingNetUsd,
+          revenuePerPaidCallUsd: snapshot.usdEstimate.revenuePerPaidCallUsd,
+          operatingCostPerPaidCallUsd: snapshot.usdEstimate.operatingCostPerPaidCallUsd,
         }
       : null,
     recentEntries: snapshot.recentEntries,
   };
 }
+
+export { parseDemoPeriodStartMs };
 
 export type MarketLoopTickResult = Awaited<ReturnType<MarketAgentController['runCycle']>> | null;
 

@@ -262,6 +262,11 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 - **Deadline Refund (`50,000,000` tinybars back to buyer `0.0.11747967`):** `0.0.11747969@1796496121.433517383` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496121-433517383)
 - **Mirror Node Check:** `moneyIn = 50000000`, `moneyOut = 50000000`, `moneyHeld = 0` (`moneyIn === moneyOut + moneyHeld`, ending balance `0`).
 
+### Initial Pre-Top-Up Escrow Run & Gate Tag
+
+- **Pre-Top-Up Verification Run (`0.0.11749999`):** Prior to the operator top-up, escrow `0.0.11749999` tested account creation (`0.0.11747969-1796495841-983588705`), USDC association (`0.0.11747969-1796495851-253260662`), and fee release (`0.0.11747969-1796495874-591441047`, `116,986` tinybars), followed by a second create attempt (`0.0.11747969-1796495890-645353457`) and failed association (`0.0.11747969-1796495897-011500290`, `INSUFFICIENT_PAYER_BALANCE`, `-662,261` tinybars). Those transactions belong to `setup/testing` costs (`pre-DEMO_PERIOD_START`).
+- **`gate-7` Git Tag:** Confirmed tagged on commit `fc55280` (`phase-7c: live Hedera testnet HBAR escrow orders & verification records`) covering the completed HBAR verification orders [`0.0.11750040`](https://hashscan.io/testnet/account/0.0.11750040) and [`0.0.11750047`](https://hashscan.io/testnet/account/0.0.11750047).
+
 ### HCS System Check & Pending USDC Live Run Note
 
 - **HCS `system_check` (`0.0.11748083`, `seq 1`, excluded from revenue totals):** `0.0.11747969@1796496128.769949702` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496128-769949702)
@@ -345,9 +350,9 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 
 ### Full Mirror Node Capital, Cost & Balance Reconciliation (`0.0.11747969`, 270 txs)
 
-- **Capital from Our Accounts (`2,000,000,000` tinybars = `20.00 HBAR`):**
-  - Initial Seed (`0.0.11733219` -> `0.0.11747969`, `CRYPTOCREATEACCOUNT`): `0.0.11733219-1796485710-311641791` (`500,000,000` tinybars = `5.00 HBAR`) — [HashScan](https://hashscan.io/testnet/transaction/0.0.11733219-1796485710-311641791)
-  - Operator Top-Up (`0.0.11733219` -> `0.0.11747969`, `CRYPTOTRANSFER`): `0.0.11733219-1796496046-991135564` (`1,500,000,000` tinybars = `15.00 HBAR`) — [HashScan](https://hashscan.io/testnet/transaction/0.0.11733219-1796496046-991135564)
+- **Capital from Our Accounts (`2,000,000,000` tinybars = `20.00 HBAR`, all pre-`DEMO_PERIOD_START`):**
+  - Initial Seed (`0.0.11733219` -> `0.0.11747969`, `CRYPTOCREATEACCOUNT`, `2026-12-05T15:48:36Z`): `0.0.11733219-1796485710-311641791` (`500,000,000` tinybars = `5.00 HBAR`) — [HashScan](https://hashscan.io/testnet/transaction/0.0.11733219-1796485710-311641791)
+  - One-Time Testing Top-Up (`0.0.11733219` -> `0.0.11747969`, `CRYPTOTRANSFER`, `2026-12-05T18:40:51Z`): `0.0.11733219-1796496046-991135564` (`1,500,000,000` tinybars = `15.00 HBAR`) — [HashScan](https://hashscan.io/testnet/transaction/0.0.11733219-1796496046-991135564). **One-time capital injection during Step 7 testing; zero top-ups from `OUR_ACCOUNTS` occurred at or after `DEMO_PERIOD_START=2026-12-06T05:00:00Z`.**
 - **Internal Excluded x402 Self-Test (`94,000,000` tinybars = `0.94 HBAR`):**
   - `0.0.7162784-1796533847-680819947` from `0.0.11747967`
 - **Escrow Fee Returns (`233,972` tinybars = `0.00233972 HBAR`):**

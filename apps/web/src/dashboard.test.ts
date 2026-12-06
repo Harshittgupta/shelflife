@@ -47,14 +47,26 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
             excludedVerificationRecords: 1,
             excludedInternalRecords: 1,
             revenueByAsset: { HBAR: '222000000', USDC: '330000' },
-            costsByAsset: { HBAR: '111000000' },
+            costsByAsset: { HBAR: '200000000' },
+            setupTestingCostsByAsset: { HBAR: '89000000' },
+            operatingCostsByAsset: { HBAR: '111000000' },
             trailing7dRevenueByAsset: { HBAR: '222000000', USDC: '330000' },
-            trailing7dCostsByAsset: { HBAR: '111000000' },
+            trailing7dCostsByAsset: { HBAR: '200000000' },
+          },
+          demoPeriod: {
+            demoPeriodStart: '2026-12-06T05:00:00.000Z',
+            paidCallsCount: 3,
+            revenueByAsset: { HBAR: '222000000', USDC: '330000' },
+            operatingCostsByAsset: { HBAR: '111000000' },
+            operatingNetByAsset: { HBAR: '111000000', USDC: '330000' },
           },
           capital: {
             capitalTinybars: '2000000000',
             internalSelfTestTinybars: '94000000',
             escrowReturnsTinybars: '233972',
+            postDemoTopUpTinybars: '0',
+            postDemoTopUpsDetected: false,
+            postDemoTopUpTxIds: [],
             transfers: [
               {
                 txId: '0.0.11733219-1796496046-991135564',
@@ -90,8 +102,13 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
             costsMicroUsd: '55500',
             netMicroUsd: '385500',
             outsideRevenueUsd: '$0.44',
-            costsUsd: '$0.06',
-            netUsd: '$0.39',
+            costsUsd: '$0.10',
+            netUsd: '$0.34',
+            demoOperatingRevenueUsd: '$0.44',
+            demoOperatingCostsUsd: '$0.06',
+            demoOperatingNetUsd: '$0.39',
+            revenuePerPaidCallUsd: '$0.147',
+            operatingCostPerPaidCallUsd: '$0.019',
           },
           recentEntries: [
             {
@@ -189,13 +206,18 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
     expect(html).toContain('987654321 tinybars');
     expect(html).toContain('2.22 HBAR');
     expect(html).toContain('0.33 USDC');
-    expect(html).toContain('1.11 HBAR (111000000 tinybars)'); // Net HBAR = 222M - 111M
+    expect(html).toContain('1.11 HBAR (111000000 tinybars)'); // Demo Net HBAR = 222M - 111M
+    expect(html).toContain('Demo-Period Operating P&amp;L');
+    expect(html).toContain('Rev/call $0.147');
+    expect(html).toContain('Op cost/call $0.019');
+    expect(html).toContain('Setup/testing: 0.89 HBAR');
+    expect(html).toContain('0 top-ups from OUR_ACCOUNTS since 2026-12-06T05:00:00.000Z');
     expect(html).toContain('Capital from Our Accounts');
     expect(html).toContain('20 HBAR');
     expect(html).toContain('0.0.11733219-1796496046-991135564');
     expect(html).toContain('Reconciled (0 diff)');
-    expect(html).toContain('Estimated USD Net:');
-    expect(html).toContain('$0.39');
+    expect(html).toContain('All-time USD Net Est:');
+    expect(html).toContain('$0.34');
     expect(html).toContain('HBAR ≈ $0.0500 via Mirror Node');
     expect(html).toContain('0.0.992200');
     expect(html).toContain('2026-12-06T09:00:00.000Z');
@@ -223,6 +245,28 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
       },
     });
     expect(emptyAgentsHtml).not.toContain('Agent Identities');
+
+    // Post-demo top-up warning flag renders loudly when detected
+    if (state.ledgerState.status !== 'ready' || !state.ledgerState.data.capital) {
+      throw new Error('expected ready ledger capital fixture');
+    }
+    const flaggedHtml = renderDashboardHtml({
+      ...state,
+      ledgerState: {
+        status: 'ready',
+        data: {
+          ...state.ledgerState.data,
+          capital: {
+            ...state.ledgerState.data.capital,
+            postDemoTopUpsDetected: true,
+            postDemoTopUpTinybars: '500000000',
+            postDemoTopUpTxIds: ['0.0.11733219-1796545000-000000001'],
+          },
+        },
+      },
+    });
+    expect(flaggedHtml).toContain('Warning — post-demo capital top-up detected');
+    expect(flaggedHtml).toContain('0.0.11733219-1796545000-000000001');
   });
 
   it('shows the admin run-cycle button only when localStorage token is present', () => {

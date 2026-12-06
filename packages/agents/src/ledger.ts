@@ -10,6 +10,68 @@ import {
   type UsdLedgerEstimate,
 } from '@shelflife/hedera';
 
+export const DEFAULT_DEMO_PERIOD_START = '2026-12-06T05:00:00Z';
+
+/**
+ * Known setup/verification transactions paid by `0.0.11747969` during development & Step 7
+ * (failed dev `TOKENASSOCIATE` + pre-demo HBAR escrow verification `0.0.11749999` / `0.0.11750040` / `0.0.11750047`).
+ */
+export const KNOWN_SETUP_TESTING_TX_IDS: ReadonlySet<string> = new Set([
+  '0.0.11747969-1796495841-983588705',
+  '0.0.11747969-1796495851-253260662',
+  '0.0.11747969-1796495890-645353457',
+  '0.0.11747969-1796495897-011500290',
+  '0.0.11747969-1796496048-894827520',
+  '0.0.11747969-1796496063-296170355',
+  '0.0.11747969-1796496097-528898140',
+  '0.0.11747969-1796496103-441391913',
+]);
+
+export type LedgerCostKind = 'setup_testing' | 'operating';
+
+export function parseDemoPeriodStartMs(raw: string | undefined): number {
+  const trimmed = raw?.trim();
+  const parsed = trimmed ? Date.parse(trimmed) : NaN;
+  return Number.isFinite(parsed) ? parsed : Date.parse(DEFAULT_DEMO_PERIOD_START);
+}
+
+/**
+ * Deterministic classifier separating one-time setup/testing expenses from ongoing operating costs (§4.14):
+ * - `setup_testing`: non-SUCCESS dev txs, `system_check` / `hcs_relay_smoke_check`, known setup/verify tx IDs,
+ *   or transactions/setup debits strictly before `DEMO_PERIOD_START`.
+ * - `operating`: shopper audit inputs, HCS logging fees, real-order escrow costs, and normal debits at/after `DEMO_PERIOD_START`.
+ */
+export function classifyLedgerCostKind(params: {
+  txId?: string | null | undefined;
+  txResult?: string | undefined;
+  category?: unknown;
+  recordType?: unknown;
+  recordEvent?: unknown;
+  timestampMs: number;
+  demoPeriodStartMs: number;
+  setupTestingTxIds?: ReadonlySet<string> | undefined;
+}): LedgerCostKind {
+  if (params.txResult !== undefined && params.txResult !== 'SUCCESS') {
+    return 'setup_testing';
+  }
+  if (
+    params.recordType === 'system_check' ||
+    params.recordEvent === 'hcs_relay_smoke_check' ||
+    params.category === 'escrow_verify' ||
+    params.category === 'setup'
+  ) {
+    return 'setup_testing';
+  }
+  const txSet = params.setupTestingTxIds ?? KNOWN_SETUP_TESTING_TX_IDS;
+  if (params.txId && txSet.has(toMirrorTransactionId(params.txId))) {
+    return 'setup_testing';
+  }
+  if (params.timestampMs > 0 && params.timestampMs < params.demoPeriodStartMs) {
+    return 'setup_testing';
+  }
+  return 'operating';
+}
+
 export interface LedgerTopicMap {
   fees?: string | undefined;
   costs?: string | undefined;
@@ -21,7 +83,9 @@ export interface UnloggedMirrorCost {
   txId: string;
   tinybars: bigint;
   category: 'network_fee' | 'shopper_test' | 'escrow_create';
+  costKind: LedgerCostKind;
   ts: string;
+  timestampMs: number;
   inTrailingWindow: boolean;
 }
 
@@ -35,13 +99,25 @@ export interface ClassifiedMirrorInflow {
   category: MirrorInflowCategory;
   fromAccounts: string[];
   amountTinybars: bigint;
+  afterDemoStart: boolean;
 }
 
 export interface MirrorCapitalSummary {
   capitalTinybars: bigint;
   internalSelfTestTinybars: bigint;
   escrowReturnsTinybars: bigint;
+  postDemoTopUpTinybars: bigint;
+  postDemoTopUpsDetected: boolean;
+  postDemoTopUpTxIds: string[];
   transfers: ClassifiedMirrorInflow[];
+}
+
+export interface DemoPeriodOperatingSummary {
+  demoPeriodStart: string;
+  paidCallsCount: number;
+  revenueByAsset: Record<string, bigint>;
+  operatingCostsByAsset: Record<string, bigint>;
+  operatingNetByAsset: Record<string, bigint>;
 }
 
 export interface LedgerReconciliation {
@@ -66,6 +142,7 @@ export interface PublicLedgerEntry {
   hashscanTopicUrl: string;
   hashscanTxUrl: string | null;
   isExcluded: boolean;
+  costKind?: LedgerCostKind | undefined;
   record: Record<string, unknown>;
 }
 
@@ -78,8 +155,11 @@ export interface HederaMarketLedgerSnapshot {
   treasuryBalanceTinybars: bigint | null;
   revenueByAsset: Record<string, bigint>;
   costsByAsset: Record<string, bigint>;
+  setupTestingCostsByAsset: Record<string, bigint>;
+  operatingCostsByAsset: Record<string, bigint>;
   trailingRevenueByAsset: Record<string, bigint>;
   trailingCostsByAsset: Record<string, bigint>;
+  demoPeriod: DemoPeriodOperatingSummary;
   countedRecords: number;
   excludedVerificationRecords: number;
   excludedInternalRecords: number;
@@ -101,6 +181,17 @@ function parseTimestampMs(msg: DecodedTopicMessage): number {
   return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
 }
 
+function resolveTxEventTimestampMs(txRef: string | null, msg: DecodedTopicMessage): number {
+  if (txRef) {
+    const parts = txRef.split('-');
+    const sec = Number(parts[1] ?? '0');
+    if (Number.isFinite(sec) && sec > 1_000_000_000) {
+      return sec * 1000;
+    }
+  }
+  return parseTimestampMs(msg);
+}
+
 function resolveTxRefFromRecord(record: Record<string, unknown>): string | null {
   for (const field of ['txRef', 'txId', 'sweepTxId', 'paymentRef']) {
     const val = record[field];
@@ -120,6 +211,8 @@ function classifyMirrorLedgerFlows(params: {
   excludedInternalTxIds: ReadonlySet<string>;
   countedRevenueTxIds: ReadonlySet<string>;
   cutoffMs: number;
+  demoPeriodStartMs: number;
+  setupTestingTxIds: ReadonlySet<string>;
   baseUrl: string;
 }): {
   unloggedCosts: UnloggedMirrorCost[];
@@ -131,6 +224,8 @@ function classifyMirrorLedgerFlows(params: {
   let capitalTinybars = 0n;
   let internalSelfTestTinybars = 0n;
   let escrowReturnsTinybars = 0n;
+  let postDemoTopUpTinybars = 0n;
+  const postDemoTopUpTxIds: string[] = [];
   let treasurySweepsTinybars = 0n;
 
   for (const tx of params.txs) {
@@ -138,6 +233,7 @@ function classifyMirrorLedgerFlows(params: {
     const sec = Number(tx.consensus_timestamp.split('.')[0] ?? '0');
     const txMs = Number.isFinite(sec) ? sec * 1000 : 0;
     const inTrailingWindow = txMs === 0 || txMs >= params.cutoffMs;
+    const afterDemoStart = txMs > 0 && txMs >= params.demoPeriodStartMs;
     const ts = new Date(txMs || Date.now()).toISOString();
 
     const transfers = tx.transfers ?? [];
@@ -166,6 +262,10 @@ function classifyMirrorLedgerFlows(params: {
       } else if (senders.some((s) => params.ourAccounts.has(s.account))) {
         category = tx.name === 'CRYPTOCREATEACCOUNT' ? 'seed' : 'top_up';
         capitalTinybars += marketDelta;
+        if (afterDemoStart) {
+          postDemoTopUpTinybars += marketDelta;
+          postDemoTopUpTxIds.push(normId);
+        }
       } else {
         category = 'escrow_return';
         escrowReturnsTinybars += marketDelta;
@@ -179,6 +279,7 @@ function classifyMirrorLedgerFlows(params: {
         category,
         fromAccounts: senders.map((s) => s.account),
         amountTinybars: marketDelta,
+        afterDemoStart,
       });
       continue;
     }
@@ -213,11 +314,22 @@ function classifyMirrorLedgerFlows(params: {
       category = 'shopper_test';
     }
 
+    const costKind = classifyLedgerCostKind({
+      txId: normId,
+      txResult: tx.result,
+      category,
+      timestampMs: txMs,
+      demoPeriodStartMs: params.demoPeriodStartMs,
+      setupTestingTxIds: params.setupTestingTxIds,
+    });
+
     unloggedCosts.push({
       txId: normId,
       tinybars: debited,
       category,
+      costKind,
       ts,
+      timestampMs: txMs,
       inTrailingWindow,
     });
   }
@@ -229,6 +341,9 @@ function classifyMirrorLedgerFlows(params: {
       capitalTinybars,
       internalSelfTestTinybars,
       escrowReturnsTinybars,
+      postDemoTopUpTinybars,
+      postDemoTopUpsDetected: postDemoTopUpTxIds.length > 0,
+      postDemoTopUpTxIds,
       transfers: inflowTransfers,
     },
     treasurySweepsTinybars,
@@ -252,6 +367,8 @@ export async function readMarketLedgerFromHedera(params: {
   ourAccounts: ReadonlySet<string>;
   network?: 'testnet' | 'mainnet' | undefined;
   trailingWindowDays?: number | undefined;
+  demoPeriodStartMs?: number | undefined;
+  setupTestingTxIds?: ReadonlySet<string> | undefined;
   nowMs?: number | undefined;
 }): Promise<HederaMarketLedgerSnapshot> {
   const network = params.network ?? 'testnet';
@@ -259,6 +376,8 @@ export async function readMarketLedgerFromHedera(params: {
   const nowMs = params.nowMs ?? Date.now();
   const windowDays = params.trailingWindowDays ?? 7;
   const cutoffMs = nowMs - windowDays * 86_400_000;
+  const demoPeriodStartMs = params.demoPeriodStartMs ?? Date.parse(DEFAULT_DEMO_PERIOD_START);
+  const setupTestingTxIds = params.setupTestingTxIds ?? KNOWN_SETUP_TESTING_TX_IDS;
   const treasuryId = params.treasuryAccountId?.trim() || null;
 
   const [marketBal, treasuryBal, accountTxs, exchangeRate] = await Promise.all([
@@ -305,10 +424,15 @@ export async function readMarketLedgerFromHedera(params: {
 
   const ledgerRecords: Array<Record<string, unknown>> = [];
   const trailingRecords: Array<Record<string, unknown>> = [];
+  const demoRevenueRecords: Array<Record<string, unknown>> = [];
+  const setupTestingCostsByAsset: Record<string, bigint> = {};
+  const operatingCostsByAsset: Record<string, bigint> = {};
+  const demoOperatingCostsByAsset: Record<string, bigint> = {};
   const seenCostTxIds = new Set<string>();
   const excludedInternalTxIds = new Set<string>();
   const countedRevenueTxIds = new Set<string>();
   const recentEntries: PublicLedgerEntry[] = [];
+  let demoPaidCallsCount = 0;
 
   for (const { topic, topicId, messages } of fetchedByTopic) {
     for (const msg of messages) {
@@ -316,6 +440,7 @@ export async function readMarketLedgerFromHedera(params: {
       if (!rec) continue;
 
       const txRef = resolveTxRefFromRecord(rec);
+      const eventMs = resolveTxEventTimestampMs(txRef, msg);
       if (rec['type'] === 'cost' && txRef) {
         seenCostTxIds.add(txRef);
       }
@@ -328,6 +453,11 @@ export async function readMarketLedgerFromHedera(params: {
       const isExcluded =
         !isCountedLedgerRecord(rec) || (rec['type'] === 'forecast_call' && isInternal);
 
+      if (rec['type'] === 'forecast_call' && !isExcluded) {
+        if (eventMs >= demoPeriodStartMs) {
+          demoPaidCallsCount += 1;
+        }
+      }
       if (rec['type'] === 'forecast_call' && txRef) {
         if (isInternal) {
           excludedInternalTxIds.add(txRef);
@@ -338,10 +468,46 @@ export async function readMarketLedgerFromHedera(params: {
         countedRevenueTxIds.add(txRef);
       }
 
+      let costKind: LedgerCostKind | undefined;
+      if (rec['type'] === 'cost' && isCountedLedgerRecord(rec) && rec['amount'] != null) {
+        const asset = typeof rec['asset'] === 'string' ? rec['asset'] : 'HBAR';
+        const rawAmt = rec['amount'];
+        if (
+          typeof rawAmt === 'string' ||
+          typeof rawAmt === 'number' ||
+          typeof rawAmt === 'bigint'
+        ) {
+          const amount = BigInt(rawAmt);
+          costKind = classifyLedgerCostKind({
+            txId: txRef,
+            category: rec['category'],
+            recordType: rec['type'],
+            recordEvent: rec['event'],
+            timestampMs: eventMs,
+            demoPeriodStartMs,
+            setupTestingTxIds,
+          });
+          if (costKind === 'setup_testing') {
+            setupTestingCostsByAsset[asset] = (setupTestingCostsByAsset[asset] ?? 0n) + amount;
+          } else {
+            operatingCostsByAsset[asset] = (operatingCostsByAsset[asset] ?? 0n) + amount;
+            if (eventMs >= demoPeriodStartMs) {
+              demoOperatingCostsByAsset[asset] = (demoOperatingCostsByAsset[asset] ?? 0n) + amount;
+            }
+          }
+        }
+      }
+
       if (topic !== 'agent-decisions') {
         ledgerRecords.push(rec);
         if (parseTimestampMs(msg) >= cutoffMs) {
           trailingRecords.push(rec);
+        }
+        if (
+          eventMs >= demoPeriodStartMs &&
+          (rec['type'] === 'fee' || rec['type'] === 'forecast_call')
+        ) {
+          demoRevenueRecords.push(rec);
         }
       }
 
@@ -353,6 +519,7 @@ export async function readMarketLedgerFromHedera(params: {
         hashscanTopicUrl: `${baseUrl}/topic/${topicId}`,
         hashscanTxUrl: txRef ? `${baseUrl}/transaction/${txRef}` : null,
         isExcluded,
+        costKind,
         record: rec,
       });
     }
@@ -369,11 +536,14 @@ export async function readMarketLedgerFromHedera(params: {
     excludedInternalTxIds,
     countedRevenueTxIds,
     cutoffMs,
+    demoPeriodStartMs,
+    setupTestingTxIds,
     baseUrl,
   });
 
   const fullSummary = summarizeRevenueAndCosts(ledgerRecords, params.ourAccounts);
   const trailingSummary = summarizeRevenueAndCosts(trailingRecords, params.ourAccounts);
+  const demoRevenueSummary = summarizeRevenueAndCosts(demoRevenueRecords, params.ourAccounts);
 
   const costsByAsset = { ...fullSummary.costsByAsset };
   const trailingCostsByAsset = { ...trailingSummary.costsByAsset };
@@ -382,6 +552,23 @@ export async function readMarketLedgerFromHedera(params: {
     if (uc.inTrailingWindow) {
       trailingCostsByAsset['HBAR'] = (trailingCostsByAsset['HBAR'] ?? 0n) + uc.tinybars;
     }
+    if (uc.costKind === 'setup_testing') {
+      setupTestingCostsByAsset['HBAR'] = (setupTestingCostsByAsset['HBAR'] ?? 0n) + uc.tinybars;
+    } else {
+      operatingCostsByAsset['HBAR'] = (operatingCostsByAsset['HBAR'] ?? 0n) + uc.tinybars;
+      if (uc.timestampMs === 0 || uc.timestampMs >= demoPeriodStartMs) {
+        demoOperatingCostsByAsset['HBAR'] = (demoOperatingCostsByAsset['HBAR'] ?? 0n) + uc.tinybars;
+      }
+    }
+  }
+
+  const demoOperatingNetByAsset: Record<string, bigint> = {};
+  for (const asset of new Set([
+    ...Object.keys(demoRevenueSummary.revenueByAsset),
+    ...Object.keys(demoOperatingCostsByAsset),
+  ])) {
+    demoOperatingNetByAsset[asset] =
+      (demoRevenueSummary.revenueByAsset[asset] ?? 0n) - (demoOperatingCostsByAsset[asset] ?? 0n);
   }
 
   const outsideRevenueTinybars = fullSummary.revenueByAsset['HBAR'] ?? 0n;
@@ -399,6 +586,9 @@ export async function readMarketLedgerFromHedera(params: {
     ? computeLedgerUsdEstimate({
         revenueByAsset: fullSummary.revenueByAsset,
         costsByAsset,
+        demoRevenueByAsset: demoRevenueSummary.revenueByAsset,
+        demoOperatingCostsByAsset,
+        demoPaidCallsCount,
         rate: exchangeRate,
       })
     : null;
@@ -412,8 +602,17 @@ export async function readMarketLedgerFromHedera(params: {
     treasuryBalanceTinybars,
     revenueByAsset: fullSummary.revenueByAsset,
     costsByAsset,
+    setupTestingCostsByAsset,
+    operatingCostsByAsset,
     trailingRevenueByAsset: trailingSummary.revenueByAsset,
     trailingCostsByAsset,
+    demoPeriod: {
+      demoPeriodStart: new Date(demoPeriodStartMs).toISOString(),
+      paidCallsCount: demoPaidCallsCount,
+      revenueByAsset: demoRevenueSummary.revenueByAsset,
+      operatingCostsByAsset: demoOperatingCostsByAsset,
+      operatingNetByAsset: demoOperatingNetByAsset,
+    },
     countedRecords: fullSummary.countedRecords,
     excludedVerificationRecords: fullSummary.excludedVerificationRecords,
     excludedInternalRecords: fullSummary.excludedInternalRecords,

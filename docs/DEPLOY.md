@@ -82,6 +82,7 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 | `MARKET_X402_MAX_USDC_UNITS` | Optional | Cap for external USDC x402 input |
 | `ESCROW_PAUSED` | Yes | Safety circuit breaker (`false` in normal operation) |
 | `OUR_ACCOUNTS` | Yes | Comma-separated internal Hedera account IDs (excluded from revenue) |
+| `DEMO_PERIOD_START` | `render.yaml` default | ISO UTC cutoff separating pre-demo `setup/testing` from `operating` P&L (`2026-12-06T05:00:00Z`) |
 | `SEPOLIA_RPC_URL` | Yes (ENS) | Sepolia RPC endpoint for live ENSv2 resolution & updates (disabled cleanly if unset) |
 | `ENS_PARENT_NAME` | Yes (ENS) | ENSv2 parent domain on Sepolia (`shelflife-agents.eth`) |
 | `ENS_UPDATE_EVERY_N_SALES` | `render.yaml` default | ENS text-record update cadence per confirmed sales (`5`) |
