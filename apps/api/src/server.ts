@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
@@ -34,6 +35,8 @@ export interface AppServerOptions {
   x402?: X402Service | undefined;
   getAgentLedger?: (() => Promise<Record<string, unknown>>) | undefined;
   getAgents?: (() => Promise<ResolvedEnsAgentsResult>) | undefined;
+  adminToken?: string | undefined;
+  runMarketCycle?: (() => Promise<Record<string, unknown>>) | undefined;
   webDistDir?: string | undefined;
   network?: string | undefined;
   nowMs?: (() => number) | undefined;
@@ -92,9 +95,15 @@ function tryServeStatic(res: ServerResponse, webDistDir: string, pathname: strin
 
   let target = candidate;
   if (!existsSync(target) || statSync(target).isDirectory()) {
-    const fallback = join(rootResolved, 'index.html');
-    if (!existsSync(fallback)) return false;
-    target = fallback;
+    const dirIndex =
+      existsSync(target) && statSync(target).isDirectory() ? join(target, 'index.html') : null;
+    if (dirIndex && existsSync(dirIndex)) {
+      target = dirIndex;
+    } else {
+      const fallback = join(rootResolved, 'index.html');
+      if (!existsSync(fallback)) return false;
+      target = fallback;
+    }
   }
 
   const data = readFileSync(target);
@@ -121,6 +130,26 @@ function parseCreateBatchBody(body: Record<string, unknown>): CreateBatchInput {
     capturedBy: typeof body['capturedBy'] === 'string' ? body['capturedBy'] : '',
     confirmed: body['confirmed'] === true,
   };
+}
+
+function extractBearerOrAdminToken(req: IncomingMessage): string | null {
+  const headerToken = req.headers['x-admin-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const auth = req.headers['authorization'];
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  return null;
+}
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 /** Create the modular ShelfLife HTTP server serving both API routes and built PWA assets (§4.2, §16). */
@@ -158,6 +187,22 @@ export function createAppServer(options: AppServerOptions): Server {
           const result: ResolvedEnsAgentsResult = options.getAgents
             ? await options.getAgents()
             : { configured: false, network: 'sepolia', parentName: null, agents: [] };
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/admin/agent/run-cycle') {
+          const expectedToken = options.adminToken?.trim();
+          const providedToken = extractBearerOrAdminToken(req);
+          if (!expectedToken || !providedToken || !safeTokenEquals(providedToken, expectedToken)) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          if (!options.runMarketCycle) {
+            sendJson(res, 503, { error: 'Market agent loop not configured' });
+            return;
+          }
+          const result = await options.runMarketCycle();
           sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
           return;
         }

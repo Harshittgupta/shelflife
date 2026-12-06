@@ -371,8 +371,10 @@ export async function readPublicAgentLedger(params: {
   };
 }
 
+export type MarketLoopTickResult = Awaited<ReturnType<MarketAgentController['runCycle']>> | null;
+
 export interface InProcessMarketLoopHandle {
-  runTickOnce: () => Promise<void>;
+  runTickOnce: () => Promise<MarketLoopTickResult>;
   start: () => void;
   stop: () => void;
 }
@@ -488,20 +490,22 @@ export function createInProcessMarketLoop(params: {
   let timer: ReturnType<typeof setInterval> | null = null;
   let running = false;
 
-  const runTickOnce = async (): Promise<void> => {
-    if (running) return;
+  const runTickOnce = async (): Promise<MarketLoopTickResult> => {
+    if (running) return null;
     running = true;
     try {
       if (outboxRelay) {
         await outboxRelay.runOnce();
       }
-      await controller.runCycle();
+      const cycleResult = await controller.runCycle();
       if (outboxRelay) {
         await outboxRelay.runOnce();
       }
+      return cycleResult;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Market loop cycle error';
       process.stderr.write(`[market-loop] ${msg}\n`);
+      return null;
     } finally {
       running = false;
     }

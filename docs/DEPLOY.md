@@ -1,6 +1,6 @@
 # Deploying ShelfLife on Render Free Tier (§16)
 
-ShelfLife runs as a single Render Node web service (`shelflife`) backed by a single free Render Postgres database (`shelflife-db`), defined in [`render.yaml`](../render.yaml). One service hosts both the REST API and the built PWA (`apps/web/dist`), with scheduled loops in-process and no local file uploads.
+ShelfLife runs as a single Render Node web service (`shelflife`) backed by a single free Render Postgres database (`shelflife-db`), defined in [`render.yaml`](../render.yaml). One service hosts the REST API, the public live dashboard at `/`, and the shop capture PWA at `/shop` (`apps/web/dist`), with scheduled loops in-process and no local file uploads.
 
 ## Managed Automatically by Render (do not set manually)
 
@@ -30,6 +30,7 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 | `TREASURY_KEY_3` | Treasury 2-of-3 signer key 3 |
 | `HCS_SUBMIT_KEY` | Shared submit key for private HCS topics |
 | `ENS_OWNER_PRIVATE_KEY` | Sepolia wallet key controlling `ENS_PARENT_NAME` |
+| `ADMIN_TOKEN` | Secret bearer token protecting `POST /admin/agent/run-cycle` |
 | `LLM_API_KEY` | LLM provider API key |
 
 ### Non-Secret Configuration

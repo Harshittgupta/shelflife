@@ -119,6 +119,41 @@ async function start(): Promise<void> {
       })
     : null;
 
+  const adminToken = process.env['ADMIN_TOKEN']?.trim() || undefined;
+  const runMarketCycle = marketLoop
+    ? async (): Promise<Record<string, unknown>> => {
+        const res = await marketLoop.runTickOnce();
+        if (!res) {
+          return { ok: true, status: 'skipped or already running' };
+        }
+        if (res.skippedConcurrent) {
+          return { ok: true, status: 'no action', reason: 'cycle already running' };
+        }
+        const d = res.decision;
+        if (!d) {
+          return { ok: true, status: 'no action' };
+        }
+        const actionTaken = d.priceRaised || d.pausePaidSales || d.sweepAmountTinybars > 0n;
+        return {
+          ok: true,
+          status: actionTaken ? d.outcome : 'no action',
+          decision: {
+            outcome: d.outcome,
+            toolCall: d.toolCall,
+            reason: d.reason,
+            priceRaised: d.priceRaised,
+            pausePaidSales: d.pausePaidSales,
+            quotePriceTinybars: d.nextQuotePriceTinybars.toString(),
+            feeBps: d.nextFeeBps,
+            sweepAmountTinybars: d.sweepAmountTinybars.toString(),
+          },
+          sweepTxId: res.sweepTxId,
+          explanation: res.explanation,
+          ledgerPublished: res.ledgerPublished,
+        };
+      }
+    : undefined;
+
   const webDistDir = resolve(rootDir, 'apps/web/dist');
   const port = Number(process.env['PORT']?.trim() || '3000');
   const server = createAppServer({
@@ -127,6 +162,8 @@ async function start(): Promise<void> {
     x402,
     getAgentLedger,
     getAgents,
+    adminToken,
+    runMarketCycle,
     webDistDir: existsSync(webDistDir) ? webDistDir : undefined,
     network,
   });

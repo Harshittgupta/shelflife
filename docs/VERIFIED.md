@@ -329,3 +329,16 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 - **Live `viem` Resolution Confirmed:**
   - [`market.shelflife-agents.eth`](https://sepolia.app.ens.domains/market.shelflife-agents.eth) -> coin `3030` = `0x0000000000000000000000000000000000b34281` (`0.0.11747969`), `agent-endpoint[x402]` = `https://shelflife-w5uc.onrender.com/quote`, `payment-preference` = `USDC 0.0.429274` + native `HBAR` on `eip155:296`, HCS topics `0.0.11748086`, `0.0.11748088`, `0.0.11748089`, `0.0.11748090`.
   - [`forecast.shelflife-agents.eth`](https://sepolia.app.ens.domains/forecast.shelflife-agents.eth) -> coin `3030` = `0x0000000000000000000000000000000000b34280` (`0.0.11747968`), same ENSIP-26 endpoint, ENSIP-31 preferences, and HCS topics.
+
+---
+
+## 14. Revenue Breakdown by Payer Account & Transaction ID (`forecast-calls` `0.0.11748089`)
+
+- **Date verified:** 2026-12-06 (live HCS `0.0.11748089` + Mirror Node `0.0.7162784-1796538786-176476998`):
+  - **Excluded (`OUR_ACCOUNTS` internal self-test):** `0.0.7162784-1796533847-680819947` (`seq 1`, payer `0.0.11747967`, `94,000,000` tinybars HBAR) — tagged `internal: true`, `excludedInternalRecords: 1`, **0 counted**.
+  - **Outside USDC revenue (`100,000` base units = `0.10 USDC`):**
+    - `0.0.7162784-1796534319-704760694` (`seq 2`, payer `0.0.11727234`, `50,000` USDC)
+    - `0.0.7162784-1796534328-293482587` (`seq 3`, payer `0.0.11727234`, `50,000` USDC)
+  - **Outside HBAR revenue (`104,000,000` tinybars = `1.04 HBAR`):**
+    - `0.0.7162784-1796538786-176476998` (`seq 4`, payer `0.0.11644776` — external account not in `OUR_ACCOUNTS`, `104,000,000` tinybars HBAR).
+- **Result:** ENS `shelflife.revenue.hbar-tinybars = "104000000"` and `shelflife.revenue.usdc-units = "100000"` accurately exclude `0.0.11747967` and match live outside Hedera revenue.

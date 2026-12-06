@@ -1,7 +1,7 @@
 {
   "name": "ShelfLife Kirana",
   "short_name": "ShelfLife",
-  "start_url": "/",
+  "start_url": "/shop",
   "display": "standalone",
   "background_color": "#f6f7f5",
   "theme_color": "#0f5132"

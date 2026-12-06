@@ -97,7 +97,7 @@ Checklist covering every section (`§0`–`§17`) of [docs/ARCHITECTURE.md](./AR
   - **Acceptance test:** Policy tests reject cold-chain items for unflagged shops and enforce stricter `use_by` margin; ledger serializer tests verify zero PII fields in HCS/ENS payloads; UI/README contain prototype disclaimer.
 
 ## §9 Reliability, observability and reconciliation
-- [ ] Implement correlation IDs in structured logs, operational metrics, alerts (outbox lag, low balance, `ESCROW_PAUSED`, abnormal discount depth), daily non-mutating reconciliation job (`reconciliation_runs`), and public dashboard reading solely from HCS + Mirror Node (`§9`).
+- [ ] Implement correlation IDs in structured logs, operational metrics, alerts (outbox lag, low balance, `ESCROW_PAUSED`, abnormal discount depth), daily non-mutating reconciliation job (`reconciliation_runs`), and public dashboard at `/` (reading solely from live `/agent/ledger`, `/agents`, and `/quote`, with shop PWA served at `/shop` and `ADMIN_TOKEN`-gated `POST /admin/agent/run-cycle`) (`§9`). *(Public dashboard + `/shop` + admin cycle trigger done in Step 13.)*
   - **Acceptance test:** Reconciliation test injects a synthetic mismatch between DB and Mirror Node/HCS fixture and verifies it flags the discrepancy without modifying balances/states; public dashboard queries only Mirror Node / HCS endpoints.
 
 ## §10 Stack

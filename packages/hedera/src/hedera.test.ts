@@ -809,4 +809,51 @@ describe('treasury & HCS topic setup scripts (§4.7)', () => {
     expect(written).toContain('HCS_TOPIC_AGENT_DECISIONS=0.0.7006');
     expect(logs.join('\n')).not.toContain(submitKey);
   });
+
+  it('excludes OUR_ACCOUNTS self-test payments (e.g. 0.0.11747967) even without isInternal flag while counting external payers', () => {
+    const ourAccounts = new Set(['0.0.11747967', '0.0.11747969']);
+    const summary = summarizeRevenueAndCosts(
+      [
+        {
+          type: 'forecast_call',
+          txId: '0.0.7162784-1796533847-680819947',
+          payerAccount: '0.0.11747967',
+          asset: 'HBAR',
+          amount: '94000000',
+        },
+        {
+          type: 'forecast_call',
+          txId: '0.0.7162784-1796534319-704760694',
+          payerAccount: '0.0.11727234',
+          asset: 'USDC',
+          amount: '50000',
+          isInternal: false,
+        },
+        {
+          type: 'forecast_call',
+          txId: '0.0.7162784-1796534328-293482587',
+          payerAccount: '0.0.11727234',
+          asset: 'USDC',
+          amount: '50000',
+          isInternal: false,
+        },
+        {
+          type: 'forecast_call',
+          txId: '0.0.7162784-1796538786-176476998',
+          payerAccount: '0.0.11644776',
+          asset: 'HBAR',
+          amount: '104000000',
+          isInternal: false,
+        },
+      ],
+      ourAccounts,
+    );
+
+    expect(summary.excludedInternalRecords).toBe(1);
+    expect(summary.countedRecords).toBe(3);
+    expect(summary.revenueByAsset).toEqual({
+      HBAR: 104_000_000n,
+      USDC: 100_000n,
+    });
+  });
 });

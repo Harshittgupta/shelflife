@@ -1,0 +1,462 @@
+export const GITHUB_REPO_URL = 'https://github.com/Harshittgupta/shelflife';
+
+export interface LedgerEntryView {
+  topic: string;
+  topicId: string;
+  sequenceNumber: number;
+  consensusTimestamp: string;
+  hashscanTopicUrl: string;
+  hashscanTxUrl: string | null;
+  isExcluded: boolean;
+  record: Record<string, unknown>;
+}
+
+export interface AgentLedgerResponse {
+  network: string;
+  source: string;
+  marketAccount: {
+    accountId: string;
+    balanceTinybars: string;
+    usdcUnits: string;
+    hashscanUrl: string;
+  };
+  treasuryAccount: {
+    accountId: string;
+    balanceTinybars: string;
+    hashscanUrl: string;
+  } | null;
+  totals: {
+    countedRecords: number;
+    excludedVerificationRecords: number;
+    excludedInternalRecords: number;
+    revenueByAsset: Record<string, string>;
+    costsByAsset: Record<string, string>;
+    trailing7dRevenueByAsset: Record<string, string>;
+    trailing7dCostsByAsset: Record<string, string>;
+  };
+  recentEntries: LedgerEntryView[];
+}
+
+export interface EnsPaymentPreferenceView {
+  version: number;
+  chainId: number | null;
+  addressHex: string | null;
+  hederaId: string | null;
+}
+
+export interface ResolvedEnsAgentView {
+  role: string;
+  ensName: string;
+  ensAppUrl: string;
+  resolverAddress: string | null;
+  hederaAddressHex: string | null;
+  hederaAccountId: string | null;
+  texts: Record<string, string | null>;
+  paymentPreferencesHex: string | null;
+  paymentPreferences: EnsPaymentPreferenceView[];
+}
+
+export interface AgentsResponse {
+  configured: boolean;
+  network: string;
+  parentName: string | null;
+  agents: ResolvedEnsAgentView[];
+}
+
+export interface QuotePaymentRequirementView {
+  scheme: string;
+  network: string;
+  amount: string;
+  asset: string;
+  payTo: string;
+  maxTimeoutSeconds?: number | undefined;
+}
+
+export interface QuoteProbeView {
+  status: 'loading' | 'ready' | 'error';
+  probeUrl: string;
+  httpStatus?: number | undefined;
+  accepts: QuotePaymentRequirementView[];
+  errorMessage?: string | undefined;
+}
+
+export interface DashboardViewState {
+  ledgerState:
+    | { status: 'loading' }
+    | { status: 'error'; message: string }
+    | { status: 'ready'; data: AgentLedgerResponse };
+  agentsState:
+    | { status: 'loading' }
+    | { status: 'error'; message: string }
+    | { status: 'ready'; data: AgentsResponse };
+  quoteProbe: QuoteProbeView;
+  hasAdminToken: boolean;
+  adminBusy: boolean;
+  adminStatusMessage: string;
+}
+
+export function escHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function asText(val: unknown, fallback = ''): string {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') {
+    return String(val);
+  }
+  return fallback;
+}
+
+export function formatFixedUnits(rawUnits: string, decimals: number): string {
+  const value = BigInt(rawUnits);
+  const negative = value < 0n;
+  const abs = negative ? -value : value;
+  const divisor = 10n ** BigInt(decimals);
+  const whole = abs / divisor;
+  const frac = (abs % divisor).toString().padStart(decimals, '0').replace(/0+$/, '');
+  const prefix = negative ? '-' : '';
+  return frac ? `${prefix}${whole.toString()}.${frac}` : `${prefix}${whole.toString()}`;
+}
+
+function formatAssetSummary(map: Record<string, string>): string {
+  const keys = Object.keys(map).sort();
+  if (keys.length === 0) return 'None recorded';
+  return keys
+    .map((asset) => {
+      const raw = map[asset] ?? '0';
+      if (asset === 'HBAR') return `${formatFixedUnits(raw, 8)} HBAR (${raw} tinybars)`;
+      if (asset === 'USDC') return `${formatFixedUnits(raw, 6)} USDC (${raw} units)`;
+      return `${raw} ${asset}`;
+    })
+    .join(' · ');
+}
+
+function formatNetSummary(revenue: Record<string, string>, costs: Record<string, string>): string {
+  const assets = [...new Set([...Object.keys(revenue), ...Object.keys(costs)])].sort();
+  if (assets.length === 0) return 'None recorded';
+  return assets
+    .map((asset) => {
+      const net = BigInt(revenue[asset] ?? '0') - BigInt(costs[asset] ?? '0');
+      const raw = net.toString();
+      if (asset === 'HBAR') return `${formatFixedUnits(raw, 8)} HBAR (${raw} tinybars)`;
+      if (asset === 'USDC') return `${formatFixedUnits(raw, 6)} USDC (${raw} units)`;
+      return `${raw} ${asset}`;
+    })
+    .join(' · ');
+}
+
+function pickLastUpdated(entries: readonly LedgerEntryView[]): string {
+  for (const entry of entries) {
+    const recTs = entry.record['ts'];
+    if (typeof recTs === 'string' && recTs.trim()) return recTs.trim();
+    if (entry.consensusTimestamp) return entry.consensusTimestamp;
+  }
+  return 'Not yet recorded';
+}
+
+function formatEntryAmount(rec: Record<string, unknown>): string {
+  const raw = rec['amount'] ?? rec['sweepTinybars'];
+  const asset = typeof rec['asset'] === 'string' ? rec['asset'] : 'HBAR';
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    if (typeof rec['book'] === 'string') return `snapshot (${rec['book']})`;
+    return asText(rec['outcome'] ?? rec['type']);
+  }
+  const str = String(raw);
+  if (asset === 'HBAR') return `${formatFixedUnits(str, 8)} HBAR`;
+  if (asset === 'USDC') return `${formatFixedUnits(str, 6)} USDC`;
+  return `${str} ${asset}`;
+}
+
+function collectHcsTopics(
+  ledger: AgentLedgerResponse | null,
+  agents: AgentsResponse | null,
+): Array<{ name: string; topicId: string; hashscanUrl: string }> {
+  const byId = new Map<string, { name: string; topicId: string; hashscanUrl: string }>();
+  const base = `https://hashscan.io/${ledger?.network === 'mainnet' ? 'mainnet' : 'testnet'}/topic`;
+
+  if (ledger) {
+    for (const entry of ledger.recentEntries) {
+      if (entry.topicId && !byId.has(entry.topicId)) {
+        byId.set(entry.topicId, {
+          name: entry.topic,
+          topicId: entry.topicId,
+          hashscanUrl: entry.hashscanTopicUrl,
+        });
+      }
+    }
+  }
+  if (agents) {
+    for (const agent of agents.agents) {
+      for (const [k, v] of Object.entries(agent.texts)) {
+        if (k.startsWith('hcs.topic.') && v && !byId.has(v)) {
+          byId.set(v, {
+            name: k.replace('hcs.topic.', ''),
+            topicId: v,
+            hashscanUrl: `${base}/${v}`,
+          });
+        }
+      }
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function renderBooksSection(state: DashboardViewState['ledgerState']): string {
+  if (state.status === 'loading') {
+    return `<section class="card" aria-label="Market agent books">
+      <h2>Market Agent Books</h2>
+      <p class="status">Loading live Hedera Mirror Node &amp; HCS ledger (free instance cold starts may take ~30s)...</p>
+    </section>`;
+  }
+  if (state.status === 'error') {
+    return `<section class="card" aria-label="Market agent books">
+      <h2>Market Agent Books</h2>
+      <p class="status error">Failed to load /agent/ledger: ${escHtml(state.message)}</p>
+    </section>`;
+  }
+
+  const d = state.data;
+  const lastUpdated = pickLastUpdated(d.recentEntries);
+  const ledgerRows = d.recentEntries.filter((e) => e.topic !== 'agent-decisions').slice(0, 12);
+
+  return `<section class="card" aria-label="Market agent books">
+    <h2>Market Agent Books</h2>
+    <div class="stat-sub">Last updated (latest HCS record): <strong>${escHtml(lastUpdated)}</strong> · Source: <code>${escHtml(d.source)}</code></div>
+    <div class="grid-2">
+      <div class="stat">
+        <div class="stat-label">Market Agent Balance</div>
+        <div class="stat-value">${escHtml(formatFixedUnits(d.marketAccount.balanceTinybars, 8))} HBAR</div>
+        <div class="stat-sub">${escHtml(d.marketAccount.balanceTinybars)} tinybars · ${escHtml(formatFixedUnits(d.marketAccount.usdcUnits, 6))} USDC · <a href="${escHtml(d.marketAccount.hashscanUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(d.marketAccount.accountId)}</a></div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Treasury Account</div>
+        <div class="stat-value">${d.treasuryAccount ? `${escHtml(formatFixedUnits(d.treasuryAccount.balanceTinybars, 8))} HBAR` : 'Unconfigured'}</div>
+        <div class="stat-sub">${d.treasuryAccount ? `${escHtml(d.treasuryAccount.balanceTinybars)} tinybars · <a href="${escHtml(d.treasuryAccount.hashscanUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(d.treasuryAccount.accountId)}</a>` : '—'}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Outside Revenue (Excludes Internal)</div>
+        <div class="stat-value">${escHtml(formatAssetSummary(d.totals.revenueByAsset))}</div>
+        <div class="stat-sub">Trailing 7d: ${escHtml(formatAssetSummary(d.totals.trailing7dRevenueByAsset))} · Excluded internal calls: ${escHtml(String(d.totals.excludedInternalRecords))}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Operational Costs</div>
+        <div class="stat-value">${escHtml(formatAssetSummary(d.totals.costsByAsset))}</div>
+        <div class="stat-sub">Net: ${escHtml(formatNetSummary(d.totals.revenueByAsset, d.totals.costsByAsset))}</div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Topic / Seq</th><th>Type</th><th>Amount / Details</th><th>Timestamp</th><th>Proof</th></tr></thead>
+        <tbody>
+          ${
+            ledgerRows.length === 0
+              ? '<tr><td colspan="5">No ledger entries returned.</td></tr>'
+              : ledgerRows
+                  .map((entry) => {
+                    const recType = asText(entry.record['type'], entry.topic);
+                    const ts = asText(entry.record['ts'], entry.consensusTimestamp);
+                    const proofHref = entry.hashscanTxUrl ?? entry.hashscanTopicUrl;
+                    const proofLabel = entry.hashscanTxUrl ? 'Tx on HashScan' : 'Topic';
+                    return `<tr>
+                      <td><code>${escHtml(entry.topic)}#${escHtml(String(entry.sequenceNumber))}</code>${entry.isExcluded ? ' (excluded)' : ''}</td>
+                      <td>${escHtml(recType)}</td>
+                      <td>${escHtml(formatEntryAmount(entry.record))}</td>
+                      <td>${escHtml(ts)}</td>
+                      <td><a href="${escHtml(proofHref)}" target="_blank" rel="noopener noreferrer">${proofLabel}</a></td>
+                    </tr>`;
+                  })
+                  .join('')
+          }
+        </tbody>
+      </table>
+    </div>
+  </section>`;
+}
+
+function renderDecisionsSection(state: DashboardViewState['ledgerState']): string {
+  if (state.status !== 'ready') {
+    return `<section class="card" aria-label="Agent decisions">
+      <h2>Agent Decisions</h2>
+      <p class="status">${state.status === 'loading' ? 'Loading agent decisions from HCS...' : 'Unavailable until ledger loads.'}</p>
+    </section>`;
+  }
+  const decisions = state.data.recentEntries
+    .filter((e) => e.topic === 'agent-decisions')
+    .slice(0, 8);
+  return `<section class="card" aria-label="Agent decisions">
+    <h2>Agent Decisions</h2>
+    ${
+      decisions.length === 0
+        ? '<p class="status">No agent decisions recorded yet.</p>'
+        : `<div class="table-wrap"><table>
+            <thead><tr><th>Seq</th><th>Outcome</th><th>Reason</th><th>Timestamp</th><th>HashScan</th></tr></thead>
+            <tbody>
+              ${decisions
+                .map((entry) => {
+                  const outcome = asText(
+                    entry.record['outcome'] ?? entry.record['event'],
+                    'decision',
+                  );
+                  const reason = asText(entry.record['reason']);
+                  const explanation =
+                    typeof entry.record['explanation'] === 'string'
+                      ? entry.record['explanation']
+                      : '';
+                  const ts = asText(entry.record['ts'], entry.consensusTimestamp);
+                  const link = entry.hashscanTxUrl ?? entry.hashscanTopicUrl;
+                  return `<tr>
+                    <td><code>#${escHtml(String(entry.sequenceNumber))}</code></td>
+                    <td><strong>${escHtml(outcome)}</strong></td>
+                    <td>${escHtml(reason)}${explanation ? `<div class="stat-sub">${escHtml(explanation)}</div>` : ''}</td>
+                    <td>${escHtml(ts)}</td>
+                    <td><a href="${escHtml(link)}" target="_blank" rel="noopener noreferrer">${entry.hashscanTxUrl ? 'Tx' : 'Topic'}</a></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table></div>`
+    }
+  </section>`;
+}
+
+function renderPaidApiSection(probe: QuoteProbeView): string {
+  const clientSnippet = `import { wrapFetchWithPayment, x402Client } from '@x402/fetch';
+import { ExactHederaClient } from '@x402/hedera';
+
+const client = new x402Client().register('hedera:testnet', new ExactHederaClient(hederaSigner));
+const paidFetch = wrapFetchWithPayment(fetch, client);
+const res = await paidFetch('${probe.probeUrl}');`;
+
+  return `<section class="card" aria-label="Paid API">
+    <h2>Paid API (<code>GET /quote</code>)</h2>
+    <p class="stat-sub"><strong>Paid endpoint on Hedera testnet (x402 v2, exact scheme):</strong> returns deterministic kirana markdown pricing and food-safety policy verdicts.</p>
+    ${
+      probe.status === 'loading'
+        ? '<p class="status">Fetching live HTTP 402 payment requirements from /quote...</p>'
+        : probe.status === 'error'
+          ? `<p class="status error">Failed to fetch /quote 402 requirements: ${escHtml(probe.errorMessage ?? 'unknown error')}</p>`
+          : `<div class="table-wrap"><table>
+              <thead><tr><th>Asset</th><th>Price (Base Units)</th><th>Network</th><th>Pay-To</th></tr></thead>
+              <tbody>
+                ${probe.accepts
+                  .map((req) => {
+                    const isHbar = req.asset === '0.0.0' || req.asset.toUpperCase() === 'HBAR';
+                    const human = isHbar
+                      ? `${formatFixedUnits(req.amount, 8)} HBAR`
+                      : `${formatFixedUnits(req.amount, 6)} USDC`;
+                    const acctUrl = `https://hashscan.io/testnet/account/${req.payTo}`;
+                    return `<tr>
+                      <td><code>${escHtml(req.asset)}</code> (${isHbar ? 'HBAR' : 'USDC'})</td>
+                      <td><strong>${escHtml(human)}</strong> (${escHtml(req.amount)})</td>
+                      <td><code>${escHtml(req.network)}</code></td>
+                      <td><a href="${escHtml(acctUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(req.payTo)}</a></td>
+                    </tr>`;
+                  })
+                  .join('')}
+              </tbody>
+            </table></div>`
+    }
+    <pre class="snippet"><code>${escHtml(clientSnippet)}</code></pre>
+  </section>`;
+}
+
+function renderAgentIdentitiesSection(state: DashboardViewState['agentsState']): string {
+  if (state.status !== 'ready' || state.data.agents.length === 0) {
+    return '';
+  }
+  return `<section class="card" aria-label="Agent identities">
+    <h2>Agent Identities (ENSv2 on Sepolia)</h2>
+    <div class="grid-2">
+      ${state.data.agents
+        .map((agent) => {
+          const prefs =
+            agent.paymentPreferences.length > 0
+              ? agent.paymentPreferences
+                  .map(
+                    (p) =>
+                      `${p.hederaId ?? p.addressHex ?? 'unknown'} (chain ${String(p.chainId ?? '')})`,
+                  )
+                  .join(', ')
+              : '—';
+          const topics = Object.entries(agent.texts)
+            .filter(([k, v]) => k.startsWith('hcs.topic.') && Boolean(v))
+            .map(([k, v]) => {
+              const id = v ?? '';
+              return `<a href="https://hashscan.io/testnet/topic/${escHtml(id)}" target="_blank" rel="noopener noreferrer">${escHtml(k.replace('hcs.topic.', ''))}: ${escHtml(id)}</a>`;
+            })
+            .join(' · ');
+
+          return `<div class="stat">
+            <div class="stat-label">${escHtml(agent.role)} agent</div>
+            <div class="stat-value"><a href="${escHtml(agent.ensAppUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(agent.ensName)}</a></div>
+            <div class="stat-sub">Hedera (coin 3030): ${
+              agent.hederaAccountId
+                ? `<a href="https://hashscan.io/testnet/account/${escHtml(agent.hederaAccountId)}" target="_blank" rel="noopener noreferrer">${escHtml(agent.hederaAccountId)}</a>`
+                : 'Unresolved'
+            }</div>
+            ${agent.texts['description'] ? `<div class="stat-sub">${escHtml(agent.texts['description'])}</div>` : ''}
+            ${agent.texts['agent-endpoint[x402]'] ? `<div class="stat-sub">Endpoint: <code>${escHtml(agent.texts['agent-endpoint[x402]'])}</code></div>` : ''}
+            ${agent.texts['agent-capabilities'] ? `<div class="stat-sub">Capabilities: <code>${escHtml(agent.texts['agent-capabilities'])}</code></div>` : ''}
+            <div class="stat-sub">ENSIP-31 Payment Prefs: ${escHtml(prefs)}</div>
+            ${topics ? `<div class="stat-sub">HCS Topics: ${topics}</div>` : ''}
+          </div>`;
+        })
+        .join('')}
+    </div>
+  </section>`;
+}
+
+/** Pure HTML renderer for the public dashboard (`/`). Every numeric figure comes strictly from API state. */
+export function renderDashboardHtml(state: DashboardViewState): string {
+  const ledger = state.ledgerState.status === 'ready' ? state.ledgerState.data : null;
+  const agents = state.agentsState.status === 'ready' ? state.agentsState.data : null;
+  const topics = collectHcsTopics(ledger, agents);
+
+  return `<main class="dash-shell">
+    <section class="card" aria-label="Overview">
+      <div class="badges">
+        <span class="badge">Hedera testnet</span>
+        <span class="badge badge-sepolia">ENS on Sepolia</span>
+      </div>
+      <h1>ShelfLife</h1>
+      <p class="lead">
+        ShelfLife coordinates autonomous market and forecast agents to clear near-expiry stock from Indian kirana shops before food spoils.
+        Agent books settle on Hedera testnet with verifiable HCS logs, while agent identities and payment preferences resolve from Sepolia ENSv2 records.
+      </p>
+      <p class="stat-sub">Hackathon prototype on Hedera testnet and Ethereum Sepolia — no mainnet assets.</p>
+      ${
+        state.hasAdminToken
+          ? `<div class="admin-bar">
+              <button type="button" id="admin-run-cycle-btn" ${state.adminBusy ? 'disabled' : ''}>
+                ${state.adminBusy ? 'Running market cycle...' : 'Run agent cycle'}
+              </button>
+              ${state.adminStatusMessage ? `<span class="status">${escHtml(state.adminStatusMessage)}</span>` : ''}
+            </div>`
+          : ''
+      }
+    </section>
+
+    ${renderBooksSection(state.ledgerState)}
+    ${renderDecisionsSection(state.ledgerState)}
+    ${renderPaidApiSection(state.quoteProbe)}
+    ${renderAgentIdentitiesSection(state.agentsState)}
+
+    <section class="card" aria-label="Links">
+      <h2>Links</h2>
+      <div class="link-list">
+        <a class="link-pill" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+        <a class="link-pill" href="/shop">Shop Capture PWA (/shop)</a>
+        ${topics
+          .map(
+            (t) =>
+              `<a class="link-pill" href="${escHtml(t.hashscanUrl)}" target="_blank" rel="noopener noreferrer">HCS ${escHtml(t.name)} (${escHtml(t.topicId)})</a>`,
+          )
+          .join('')}
+      </div>
+    </section>
+  </main>`;
+}

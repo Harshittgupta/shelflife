@@ -27,7 +27,7 @@ Maps every section of [docs/ARCHITECTURE.md](./ARCHITECTURE.md) to its code loca
 | §6 Key flows | `apps/api`, `packages/*` | End-to-end flow integration tests | Planned |
 | §7 Security | `.githooks/pre-commit`, `apps/api`, `packages/hedera`, `packages/policy` | Prompt-injection, replay, rate-limit & hook tests | In Progress |
 | §8 Compliance and food safety | `packages/policy/src/index.ts`, `packages/hedera`, `packages/ens` | `packages/policy/src/index.test.ts` (cold-chain & `use_by` margins) | In Progress |
-| §9 Reliability, observability and reconciliation | `apps/api`, `apps/web` | Correlation IDs, alerts & reconciliation diff tests | Planned |
+| §9 Reliability, observability and reconciliation | `apps/web/{index.html,shop/index.html,src/{dashboard,dashboard-render}.ts}`, `apps/api/src/{server,main}.ts`, `apps/api/src/agents/market-runner.ts` | `apps/web/src/dashboard.test.ts`, `apps/api/src/agents/ens-route.test.ts` (`/` + `/shop` + `POST /admin/agent/run-cycle`) | In Progress (Live dashboard `/`, `/shop`, and `run-cycle` done) |
 | §10 Stack & CI | `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.github/workflows/ci.yml` | CI lint, type-check & Vitest run with Postgres | In Progress |
 | §11 Build plan | `docs/TASKS.md`, `.agent/workflows/*` | Phase gate checklist completion | In Progress |
 | §12 Verify before building | `docs/VERIFIED.md` | Official doc URLs recorded for all §12 items | Verified |

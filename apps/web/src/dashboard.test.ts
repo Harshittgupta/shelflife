@@ -1,0 +1,199 @@
+import { describe, expect, it } from 'vitest';
+import { renderDashboardHtml, type DashboardViewState } from './dashboard-render.js';
+
+describe('ShelfLife live public dashboard renderer (§16)', () => {
+  it('renders cold-start loading state cleanly with no hardcoded metrics', () => {
+    const html = renderDashboardHtml({
+      ledgerState: { status: 'loading' },
+      agentsState: { status: 'loading' },
+      quoteProbe: { status: 'loading', probeUrl: 'https://example.test/quote', accepts: [] },
+      hasAdminToken: false,
+      adminBusy: false,
+      adminStatusMessage: '',
+    });
+
+    expect(html).toContain('Hedera testnet');
+    expect(html).toContain('ENS on Sepolia');
+    expect(html).toContain(
+      'indian kirana shops'.toLowerCase().replace('indian kirana shops', 'Indian kirana shops'),
+    );
+    expect(html).toContain('Loading live Hedera Mirror Node');
+    expect(html).toContain('Fetching live HTTP 402 payment requirements');
+    expect(html).not.toContain('Agent Identities');
+    expect(html).not.toContain('admin-run-cycle-btn');
+    expect(html).toContain('href="/shop"');
+  });
+
+  it('renders every section strictly from fixture API responses and omits empty agent identities', () => {
+    const state: DashboardViewState = {
+      ledgerState: {
+        status: 'ready',
+        data: {
+          network: 'testnet',
+          source: 'hedera_mirror_node_and_hcs',
+          marketAccount: {
+            accountId: '0.0.991100',
+            balanceTinybars: '987654321',
+            usdcUnits: '450000',
+            hashscanUrl: 'https://hashscan.io/testnet/account/0.0.991100',
+          },
+          treasuryAccount: {
+            accountId: '0.0.992200',
+            balanceTinybars: '123000000',
+            hashscanUrl: 'https://hashscan.io/testnet/account/0.0.992200',
+          },
+          totals: {
+            countedRecords: 5,
+            excludedVerificationRecords: 1,
+            excludedInternalRecords: 1,
+            revenueByAsset: { HBAR: '222000000', USDC: '330000' },
+            costsByAsset: { HBAR: '111000000' },
+            trailing7dRevenueByAsset: { HBAR: '222000000', USDC: '330000' },
+            trailing7dCostsByAsset: { HBAR: '111000000' },
+          },
+          recentEntries: [
+            {
+              topic: 'agent-decisions',
+              topicId: '0.0.8801',
+              sequenceNumber: 42,
+              consensusTimestamp: '1799000000.000000001',
+              hashscanTopicUrl: 'https://hashscan.io/testnet/topic/0.0.8801',
+              hashscanTxUrl:
+                'https://hashscan.io/testnet/transaction/0.0.991100-1799000000-000000001',
+              isExcluded: false,
+              record: {
+                type: 'agent_decision',
+                outcome: 'raise_price_step',
+                reason: 'Fixture reason: low runway triggered step-up',
+                ts: '2026-12-06T09:00:00.000Z',
+              },
+            },
+            {
+              topic: 'forecast-calls',
+              topicId: '0.0.8802',
+              sequenceNumber: 17,
+              consensusTimestamp: '1798999999.000000001',
+              hashscanTopicUrl: 'https://hashscan.io/testnet/topic/0.0.8802',
+              hashscanTxUrl:
+                'https://hashscan.io/testnet/transaction/0.0.7162784-1798999999-000000001',
+              isExcluded: false,
+              record: {
+                type: 'forecast_call',
+                asset: 'HBAR',
+                amount: '222000000',
+                ts: '2026-12-06T08:55:00.000Z',
+              },
+            },
+          ],
+        },
+      },
+      agentsState: {
+        status: 'ready',
+        data: {
+          configured: true,
+          network: 'sepolia',
+          parentName: 'fixture-agents.eth',
+          agents: [
+            {
+              role: 'market',
+              ensName: 'market.fixture-agents.eth',
+              ensAppUrl: 'https://sepolia.app.ens.domains/market.fixture-agents.eth',
+              resolverAddress: '0x0000000000000000000000000000000000000001',
+              hederaAddressHex: '0x00000000000000000000000000000000000f1fa4',
+              hederaAccountId: '0.0.991140',
+              texts: {
+                description: 'Fixture market description',
+                'agent-endpoint[x402]': 'https://fixture.example.test/quote',
+                'agent-capabilities': 'x402-seller,treasury-controller',
+                'hcs.topic.fees': '0.0.8803',
+              },
+              paymentPreferencesHex: '0x0001000002012800',
+              paymentPreferences: [
+                { version: 1, chainId: 296, addressHex: null, hederaId: '0.0.0' },
+              ],
+            },
+          ],
+        },
+      },
+      quoteProbe: {
+        status: 'ready',
+        probeUrl: 'https://fixture.example.test/quote?listPricePaise=10000',
+        httpStatus: 402,
+        accepts: [
+          {
+            scheme: 'exact',
+            network: 'hedera:testnet',
+            amount: '77000000',
+            asset: '0.0.0',
+            payTo: '0.0.991100',
+          },
+          {
+            scheme: 'exact',
+            network: 'hedera:testnet',
+            amount: '55000',
+            asset: '0.0.429274',
+            payTo: '0.0.991100',
+          },
+        ],
+      },
+      hasAdminToken: false,
+      adminBusy: false,
+      adminStatusMessage: '',
+    };
+
+    const html = renderDashboardHtml(state);
+    // Books & derived Net strictly match fixtures
+    expect(html).toContain('9.87654321 HBAR');
+    expect(html).toContain('987654321 tinybars');
+    expect(html).toContain('2.22 HBAR');
+    expect(html).toContain('0.33 USDC');
+    expect(html).toContain('1.11 HBAR (111000000 tinybars)'); // Net HBAR = 222M - 111M
+    expect(html).toContain('0.0.992200');
+    expect(html).toContain('2026-12-06T09:00:00.000Z');
+    // Decisions & Paid API
+    expect(html).toContain('raise_price_step');
+    expect(html).toContain('Fixture reason: low runway triggered step-up');
+    expect(html).toContain('0.77 HBAR');
+    expect(html).toContain('0.055 USDC');
+    expect(html).toContain('wrapFetchWithPayment');
+    // Agent identities & links
+    expect(html).toContain('market.fixture-agents.eth');
+    expect(html).toContain('https://sepolia.app.ens.domains/market.fixture-agents.eth');
+    expect(html).toContain('0.0.8801');
+    expect(html).toContain('0.0.8803');
+    // No hardcoded production numbers leaked
+    expect(html).not.toContain('0.0.11747969');
+    expect(html).not.toContain('104000000');
+
+    // Empty agents hides the Agent Identities section completely
+    const emptyAgentsHtml = renderDashboardHtml({
+      ...state,
+      agentsState: {
+        status: 'ready',
+        data: { configured: false, network: 'sepolia', parentName: null, agents: [] },
+      },
+    });
+    expect(emptyAgentsHtml).not.toContain('Agent Identities');
+  });
+
+  it('shows the admin run-cycle button only when localStorage token is present', () => {
+    const base: DashboardViewState = {
+      ledgerState: { status: 'loading' },
+      agentsState: { status: 'loading' },
+      quoteProbe: { status: 'loading', probeUrl: 'https://example.test/quote', accepts: [] },
+      hasAdminToken: false,
+      adminBusy: false,
+      adminStatusMessage: '',
+    };
+
+    expect(renderDashboardHtml(base)).not.toContain('admin-run-cycle-btn');
+
+    const withToken = renderDashboardHtml({
+      ...base,
+      hasAdminToken: true,
+      adminStatusMessage: 'Cycle result: no action',
+    });
+    expect(withToken).toContain('id="admin-run-cycle-btn"');
+    expect(withToken).toContain('Cycle result: no action');
+  });
+});

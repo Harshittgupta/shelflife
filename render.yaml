@@ -129,6 +129,8 @@ services:
         sync: false
       - key: OUR_ACCOUNTS
         sync: false
+      - key: ADMIN_TOKEN
+        sync: false
       - key: SEPOLIA_RPC_URL
         sync: false
       - key: ENS_PARENT_NAME
