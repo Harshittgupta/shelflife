@@ -243,6 +243,102 @@ function parseCreateBatchBody(
   };
 }
 
+function normalizeTxForHashscan(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const atMatch = /^([^@]+)@(\d+)\.(\d+)$/.exec(trimmed);
+  if (atMatch?.[1] && atMatch[2] && atMatch[3]) {
+    return `${atMatch[1]}-${atMatch[2]}-${atMatch[3]}`;
+  }
+  return trimmed.includes('@') ? trimmed.replaceAll('@', '-') : trimmed;
+}
+
+function formatDemoEventRow(
+  row: {
+    id: string;
+    event: string;
+    payload: Record<string, unknown>;
+    hcs_topic: string;
+    hcs_seq: string | null;
+    created_at: Date | string;
+  },
+  network: 'testnet' | 'mainnet',
+  topicMap: Record<string, string | undefined>,
+): {
+  id: string;
+  ts: string;
+  istTime: string;
+  actor: 'SHOP' | 'BUYER' | 'MARKET' | 'ESCROW' | 'EXTERNAL';
+  message: string;
+  hashscanUrl: string | null;
+} {
+  const p = row.payload ?? {};
+  const created = row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
+  const istTime = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(created);
+
+  let actor: 'SHOP' | 'BUYER' | 'MARKET' | 'ESCROW' | 'EXTERNAL' = 'MARKET';
+  if (row.event === 'forecast_call_paid') {
+    actor = p['internal'] === true || p['isInternal'] === true ? 'BUYER' : 'EXTERNAL';
+  } else if (row.event === 'buyer_claim_matched' || row.event === 'claim_order_created') {
+    actor = 'BUYER';
+  } else if (row.event === 'listing_created' || row.event === 'order_handoff_confirmed') {
+    actor = 'SHOP';
+  } else if (
+    row.event.startsWith('escrow_') ||
+    row.event === 'order_sale_settled' ||
+    row.hcs_topic === 'orders'
+  ) {
+    actor = 'ESCROW';
+  }
+
+  let message = typeof p['reason'] === 'string' && p['reason'].trim() ? p['reason'].trim() : '';
+  if (!message) {
+    if (row.event === 'forecast_call_paid') {
+      const asset = typeof p['asset'] === 'string' ? p['asset'] : 'HBAR';
+      const amt = typeof p['amount'] === 'string' ? p['amount'] : '?';
+      message = `Paid /quote call (${amt} ${asset} units)`;
+    } else if (row.event === 'listing_created') {
+      const name = typeof p['productName'] === 'string' ? p['productName'] : 'Listing';
+      const qty = typeof p['qty'] === 'number' ? String(p['qty']) : '?';
+      message = `Listed ${name} (qty ${qty})`;
+    } else {
+      const outcome = typeof p['outcome'] === 'string' ? p['outcome'] : row.event;
+      const acct = typeof p['escrowAccount'] === 'string' ? ` (${p['escrowAccount']})` : '';
+      message = `${outcome}${acct}`;
+    }
+  }
+
+  const txRef =
+    normalizeTxForHashscan(p['releaseTxId']) ??
+    normalizeTxForHashscan(p['refundTxId']) ??
+    normalizeTxForHashscan(p['fundingTxId']) ??
+    normalizeTxForHashscan(p['txRef']) ??
+    normalizeTxForHashscan(p['txId']);
+
+  const topicId = topicMap[row.hcs_topic];
+  const hashscanUrl = txRef
+    ? `https://hashscan.io/${network}/transaction/${txRef}`
+    : topicId && row.hcs_seq
+      ? `https://hashscan.io/${network}/topic/${topicId}`
+      : null;
+
+  return {
+    id: String(row.id),
+    ts: created.toISOString(),
+    istTime,
+    actor,
+    message,
+    hashscanUrl,
+  };
+}
+
 function extractBearerOrAdminToken(req: IncomingMessage): string | null {
   const headerToken = req.headers['x-admin-token'];
   if (typeof headerToken === 'string' && headerToken.trim()) {
@@ -328,6 +424,37 @@ export function createAppServer(options: AppServerOptions): Server {
             service: 'shelflife-api',
             network: networkLabel,
           });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/events') {
+          const outboxRes = await options.readPool.query<{
+            id: string;
+            event: string;
+            payload: Record<string, unknown>;
+            hcs_topic: string;
+            hcs_seq: string | null;
+            created_at: Date;
+          }>(
+            `SELECT id::text AS id, event, payload, hcs_topic, hcs_seq::text AS hcs_seq, created_at
+               FROM ledger_outbox
+              WHERE event NOT IN ('hcs_relay_smoke_check', 'system_check')
+              ORDER BY id DESC
+              LIMIT 30`,
+          );
+          const topicMap: Record<string, string | undefined> = {
+            sales: process.env['HCS_TOPIC_SALES'],
+            orders: process.env['HCS_TOPIC_ORDERS'],
+            fees: process.env['HCS_TOPIC_FEES'],
+            costs: process.env['HCS_TOPIC_COSTS'],
+            'forecast-calls': process.env['HCS_TOPIC_FORECAST_CALLS'],
+            'agent-decisions': process.env['HCS_TOPIC_AGENT_DECISIONS'],
+          };
+          const net = options.network ?? 'testnet';
+          const events = [...outboxRes.rows]
+            .reverse()
+            .map((r) => formatDemoEventRow(r, net, topicMap));
+          sendJson(res, 200, { events }, { 'Cache-Control': 'no-store' });
           return;
         }
 

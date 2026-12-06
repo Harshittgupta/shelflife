@@ -1005,9 +1005,10 @@ export function renderDashboardHtml(state: DashboardViewState): string {
 
   return `<main class="dash-shell">
     <section class="card" aria-label="Overview">
-      <div class="badges">
+      <div class="badges" style="align-items:center;">
         <span class="badge">Hedera testnet</span>
         <span class="badge badge-sepolia">ENS on Sepolia</span>
+        <a class="link-pill" href="/demo" style="margin-left:auto;">Live Demo (/demo)</a>
       </div>
       <h1>ShelfLife</h1>
       <p class="lead">
@@ -1060,6 +1061,7 @@ export function renderDashboardHtml(state: DashboardViewState): string {
       <h2>Links</h2>
       <div class="link-list">
         <a class="link-pill" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+        <a class="link-pill" href="/demo">Live Demo (/demo)</a>
         <a class="link-pill" href="/shop">Shop Capture PWA (/shop)</a>
         <a class="link-pill" href="/buyer">Buyer Portal (/buyer)</a>
         ${topics

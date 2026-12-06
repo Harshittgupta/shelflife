@@ -13,6 +13,7 @@ export default defineConfig({
         main: resolve(rootDir, 'index.html'),
         shop: resolve(rootDir, 'shop/index.html'),
         buyer: resolve(rootDir, 'buyer/index.html'),
+        demo: resolve(rootDir, 'demo/index.html'),
       },
     },
   },
