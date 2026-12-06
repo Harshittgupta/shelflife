@@ -1,6 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { Server } from 'node:http';
 import {
   AccountId,
@@ -36,6 +35,7 @@ import {
   DEFAULT_QUOTE_PRICE_TINYBARS,
   X402Service,
   createAppServer,
+  migrateUp,
   parseOurAccountsSet,
   runShopperDoubleChargeAudit,
   runX402SelfTest,
@@ -187,15 +187,7 @@ describe.skipIf(!TEST_DATABASE_URL)(
         options: '-c search_path=test_x402,public',
       });
 
-      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
-      const migrationsDir = resolve(repoRoot, 'apps/api/src/db/migrations');
-      const migrationFiles = readdirSync(migrationsDir)
-        .filter((f) => f.endsWith('.up.sql'))
-        .sort();
-      for (const file of migrationFiles) {
-        const sql = readFileSync(resolve(migrationsDir, file), 'utf8');
-        await pool.query(sql);
-      }
+      await migrateUp(pool);
 
       // Seed active shops: thinShop (<5 samples) & richShop (6 completed samples)
       const thinShopRes = await pool.query<{ id: string }>(

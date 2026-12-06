@@ -114,9 +114,16 @@ describe.skipIf(!TEST_DATABASE_URL)(
       const migrationFiles = readdirSync(migrationsDir)
         .filter((f) => f.endsWith('.up.sql'))
         .sort();
-      for (const file of migrationFiles) {
-        const upSql = readFileSync(resolve(migrationsDir, file), 'utf8');
-        await pool.query(upSql);
+      const lockClient = await pool.connect();
+      try {
+        await lockClient.query('SELECT pg_advisory_lock(73819204)');
+        for (const file of migrationFiles) {
+          const upSql = readFileSync(resolve(migrationsDir, file), 'utf8');
+          await lockClient.query(upSql);
+        }
+      } finally {
+        await lockClient.query('SELECT pg_advisory_unlock(73819204)').catch(() => undefined);
+        lockClient.release();
       }
 
       const shopRes = await pool.query<{ id: string }>(

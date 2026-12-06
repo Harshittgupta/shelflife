@@ -7,13 +7,27 @@ const DEFAULT_MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'mi
 
 const MIGRATION_LOCK_KEY = 73819204;
 
-async function ensureMigrationsTable(client: { query: Pool['query'] }): Promise<void> {
+function quoteIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+async function resolveMigrationsTableName(client: { query: Pool['query'] }): Promise<string> {
+  const res = await client.query<{ schema_name: string | null }>(
+    'SELECT current_schema() AS schema_name',
+  );
+  const schemaName = res.rows[0]?.schema_name?.trim() || 'public';
+  return `${quoteIdent(schemaName)}."schema_migrations"`;
+}
+
+async function ensureMigrationsTable(client: { query: Pool['query'] }): Promise<string> {
+  const tableName = await resolveMigrationsTableName(client);
   await client.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
+    CREATE TABLE IF NOT EXISTS ${tableName} (
       version TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
   `);
+  return tableName;
 }
 
 /** List sorted migration versions from `<version>.up.sql` filenames. */
@@ -35,10 +49,10 @@ export async function migrateUp(
   const lockClient = await pool.connect();
   try {
     await lockClient.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
-    await ensureMigrationsTable(lockClient);
+    const migrationsTable = await ensureMigrationsTable(lockClient);
     const versions = await listMigrationVersions(migrationsDir);
     const appliedResult = await lockClient.query<{ version: string }>(
-      'SELECT version FROM schema_migrations',
+      `SELECT version FROM ${migrationsTable}`,
     );
     const applied = new Set(appliedResult.rows.map((r) => r.version));
 
@@ -50,7 +64,7 @@ export async function migrateUp(
       try {
         await lockClient.query('BEGIN');
         await lockClient.query(sql);
-        await lockClient.query('INSERT INTO schema_migrations (version) VALUES ($1)', [version]);
+        await lockClient.query(`INSERT INTO ${migrationsTable} (version) VALUES ($1)`, [version]);
         await lockClient.query('COMMIT');
         newlyApplied.push(version);
       } catch (err) {
@@ -76,9 +90,9 @@ export async function migrateDown(
   const lockClient = await pool.connect();
   try {
     await lockClient.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
-    await ensureMigrationsTable(lockClient);
+    const migrationsTable = await ensureMigrationsTable(lockClient);
     const appliedResult = await lockClient.query<{ version: string }>(
-      'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT $1',
+      `SELECT version FROM ${migrationsTable} ORDER BY version DESC LIMIT $1`,
       [steps],
     );
 
@@ -88,7 +102,7 @@ export async function migrateDown(
       try {
         await lockClient.query('BEGIN');
         await lockClient.query(sql);
-        await lockClient.query('DELETE FROM schema_migrations WHERE version = $1', [row.version]);
+        await lockClient.query(`DELETE FROM ${migrationsTable} WHERE version = $1`, [row.version]);
         await lockClient.query('COMMIT');
         reverted.push(row.version);
       } catch (err) {
