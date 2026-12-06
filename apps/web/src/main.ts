@@ -47,6 +47,7 @@ interface ShopClaimItem {
   deadlineIst: string;
   hashscan: {
     escrowAccountUrl: string | null;
+    fundingTxUrl: string | null;
     releaseTxUrl: string | null;
     refundTxUrl: string | null;
   };
@@ -138,6 +139,7 @@ function initApp(): void {
   let shopClaims: ShopClaimItem[] = [];
   const handoffCodes = new Map<string, string>();
   let handoffNotice = '';
+  let handoffError = '';
   let draft: CaptureDraft = createEmptyCaptureDraft(session?.shop.id ?? '', '');
   let listPriceInrText = '';
   let authView: 'login' | 'register' = 'login';
@@ -148,8 +150,9 @@ function initApp(): void {
   let regShopType: ShopType = 'pilot';
   let regFssai = '';
   let regUpi = '';
-  let regMinFloorInr = '10';
-  let regDiscountPct = '20';
+  let regMinFloorInr = '5';
+  let regFloorPct = '50';
+  let regDiscountPct = '10';
   let regColdChain = false;
   let regExcluded = '';
   let registrationNotice = '';
@@ -316,14 +319,17 @@ function initApp(): void {
 
           <div class="row">
             <div>
-              <label for="regMinFloorInr">Minimum Floor Price (₹)</label>
-              <input id="regMinFloorInr" type="number" min="1" step="1" value="${esc(regMinFloorInr)}" />
+              <label for="regFloorPct">Default Floor (% of MRP)</label>
+              <input id="regFloorPct" type="number" min="10" max="90" step="1" value="${esc(regFloorPct)}" />
             </div>
             <div>
               <label for="regDiscountPct">Starting Discount (%)</label>
               <input id="regDiscountPct" type="number" min="10" max="70" step="1" value="${esc(regDiscountPct)}" />
             </div>
           </div>
+
+          <label for="regMinFloorInr">Absolute Minimum Floor (₹)</label>
+          <input id="regMinFloorInr" type="number" min="1" step="1" value="${esc(regMinFloorInr)}" />
 
           <label for="regExcluded">Excluded Categories (optional, comma-separated)</label>
           <input id="regExcluded" value="${esc(regExcluded)}" placeholder="e.g. bakery, condiments" />
@@ -455,35 +461,43 @@ function initApp(): void {
 
       <section class="card">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-          <h2 style="margin:0; font-size:16px;">Pickup Handoffs (Rail B Escrow)</h2>
+          <h2 style="margin:0; font-size:16px;">Claimed orders (Rail B Escrow)</h2>
           <button type="button" id="refresh-claims-btn" class="secondary" style="width:auto; padding:6px 10px;">Refresh</button>
         </div>
-        ${handoffNotice ? `<p class="status">${esc(handoffNotice)}</p>` : ''}
+        ${handoffNotice ? `<p class="status" style="color:#0f5132; font-weight:600;">${esc(handoffNotice)}</p>` : ''}
+        ${handoffError ? `<p class="status error">${esc(handoffError)}</p>` : ''}
         ${
           shopClaims.length === 0
-            ? '<p class="status">No buyer claims for this shop yet.</p>'
+            ? '<p class="status">No claimed orders for this shop yet.</p>'
             : shopClaims
                 .map((c) => {
                   const codeVal = handoffCodes.get(c.orderId) ?? '';
                   const buyerBadge = c.buyerBadge
                     ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${esc(c.buyerBadge)}</span>`
                     : '';
+                  const paidBadge =
+                    c.escrowState === 'Released'
+                      ? ' <span class="badge" style="background:#e8f5e9; color:#0f5132;">Paid</span>'
+                      : '';
                   const releaseLink = c.hashscan.releaseTxUrl
-                    ? ` · <a href="${esc(c.hashscan.releaseTxUrl)}" target="_blank" rel="noopener noreferrer">Release Tx</a>`
+                    ? ` · <a href="${esc(c.hashscan.releaseTxUrl)}" target="_blank" rel="noopener noreferrer">Release HashScan</a>`
                     : '';
                   const refundLink = c.hashscan.refundTxUrl
-                    ? ` · <a href="${esc(c.hashscan.refundTxUrl)}" target="_blank" rel="noopener noreferrer">Refund Tx</a>`
+                    ? ` · <a href="${esc(c.hashscan.refundTxUrl)}" target="_blank" rel="noopener noreferrer">Refund HashScan</a>`
+                    : '';
+                  const fundLink = c.hashscan.fundingTxUrl
+                    ? ` · <a href="${esc(c.hashscan.fundingTxUrl)}" target="_blank" rel="noopener noreferrer">Fund HashScan</a>`
                     : '';
                   const escrowLink = c.hashscan.escrowAccountUrl
                     ? `<a href="${esc(c.hashscan.escrowAccountUrl)}" target="_blank" rel="noopener noreferrer">Escrow</a>`
                     : '';
                   return `<div style="border-top:1px solid #e6ece8; padding-top:10px; margin-top:10px;">
-                    <strong>${esc(c.productName)}</strong> × ${String(c.qty)} (${esc(formatInr(c.totalPaise))})<br/>
-                    <small>Buyer: ${esc(c.buyerName)}${buyerBadge} · Escrow: <strong>${esc(c.escrowState ?? c.orderStatus)}</strong> · Deadline ${esc(c.deadlineIst)} ${escrowLink ? `· ${escrowLink}` : ''}${releaseLink}${refundLink}</small>
+                    <strong>${esc(c.productName)}</strong> × ${String(c.qty)} (${esc(formatInr(c.totalPaise))})${paidBadge}<br/>
+                    <small>Buyer: ${esc(c.buyerName)}${buyerBadge} · Escrow: <strong>${esc(c.escrowState ?? c.orderStatus)}</strong> · Deadline ${esc(c.deadlineIst)} ${escrowLink ? `· ${escrowLink}` : ''}${fundLink}${releaseLink}${refundLink}</small>
                     ${
                       c.escrowState === 'Claimed'
                         ? `<div class="row" style="margin-top:8px;">
-                            <input class="handoff-code-input" data-order-id="${esc(c.orderId)}" value="${esc(codeVal)}" placeholder="6-digit buyer pickup code" inputmode="numeric" />
+                            <input class="handoff-code-input" data-order-id="${esc(c.orderId)}" value="${esc(codeVal)}" placeholder="Enter pickup code (6 digits)" inputmode="numeric" />
                             <button type="button" class="confirm-handoff-btn" data-order-id="${esc(c.orderId)}" ${busy ? 'disabled' : ''}>Confirm Handoff &amp; Release</button>
                           </div>`
                         : ''
@@ -573,6 +587,9 @@ function initApp(): void {
       root.querySelector<HTMLInputElement>('#regUpi')?.addEventListener('input', (e) => {
         regUpi = (e.target as HTMLInputElement).value;
       });
+      root.querySelector<HTMLInputElement>('#regFloorPct')?.addEventListener('input', (e) => {
+        regFloorPct = (e.target as HTMLInputElement).value;
+      });
       root.querySelector<HTMLInputElement>('#regMinFloorInr')?.addEventListener('input', (e) => {
         regMinFloorInr = (e.target as HTMLInputElement).value;
       });
@@ -592,8 +609,12 @@ function initApp(): void {
           registrationNotice = '';
           render();
           try {
-            const minFloorPaise = Math.max(100, Math.round(Number(regMinFloorInr || '10') * 100));
-            const discountBps = Math.max(1000, Math.round(Number(regDiscountPct || '20') * 100));
+            const minFloorPaise = Math.max(100, Math.round(Number(regMinFloorInr || '5') * 100));
+            const defaultFloorBps = Math.min(
+              9000,
+              Math.max(1000, Math.round(Number(regFloorPct || '50') * 100)),
+            );
+            const discountBps = Math.max(1000, Math.round(Number(regDiscountPct || '10') * 100));
             const created = await registerPendingShop(
               {
                 shopName: regName,
@@ -602,6 +623,7 @@ function initApp(): void {
                 upiId: regUpi,
                 coldChainApproved: regColdChain,
                 minFloorPaise,
+                defaultFloorBps,
                 defaultStartDiscountBps: discountBps,
                 excludedCategories: regExcluded
                   .split(',')
@@ -759,13 +781,13 @@ function initApp(): void {
         const orderId = btn.getAttribute('data-order-id') ?? '';
         const pickupCode = (handoffCodes.get(orderId) ?? '').trim();
         if (!orderId || !pickupCode) {
-          errorText = 'Enter the buyer 6-digit pickup code first.';
+          handoffError = 'Enter the buyer 6-digit pickup code first.';
           render();
           return;
         }
         void (async () => {
           busy = true;
-          errorText = '';
+          handoffError = '';
           handoffNotice = '';
           render();
           try {
@@ -786,10 +808,10 @@ function initApp(): void {
               throw new Error(body.error ?? `Handoff failed (HTTP ${String(res.status)})`);
             }
             handoffCodes.delete(orderId);
-            handoffNotice = `Handoff confirmed -> Escrow ${body.escrowState ?? 'Released'}${body.releaseTxId ? ` (tx ${body.releaseTxId})` : ''}.`;
+            handoffNotice = `Paid · Escrow ${body.escrowState ?? 'Released'}${body.releaseTxId ? ` (Release tx ${body.releaseTxId})` : ''}.`;
             await Promise.all([loadBatches(), loadShopClaims()]);
           } catch (err: unknown) {
-            errorText = err instanceof Error ? err.message : 'Handoff failed';
+            handoffError = err instanceof Error ? err.message : 'Handoff failed';
           } finally {
             busy = false;
             render();

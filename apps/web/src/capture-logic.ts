@@ -48,6 +48,7 @@ export interface ShopRegistrationInput {
   upiId: string;
   coldChainApproved: boolean;
   minFloorPaise: number;
+  defaultFloorBps?: number | undefined;
   defaultStartDiscountBps: number;
   excludedCategories: string[];
 }
@@ -227,6 +228,7 @@ export async function registerPendingShop(
       floorPolicy: {
         minFloorPaise: input.minFloorPaise,
         defaultFloorPaise: input.minFloorPaise,
+        defaultFloorBps: input.defaultFloorBps ?? 5000,
         defaultStartDiscountBps: input.defaultStartDiscountBps,
       },
       excludedCategories: input.excludedCategories,

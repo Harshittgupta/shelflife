@@ -16,6 +16,7 @@ export interface ShopFloorPolicyConfig {
   defaultStartDiscountBps: number;
   defaultSteepness: number;
   defaultFloorPaise: number;
+  defaultFloorBps?: number | undefined;
   excludedCategories: string[];
 }
 
@@ -62,9 +63,10 @@ const DEFAULT_FLOOR_POLICY: ShopFloorPolicyConfig = {
   maxStartDiscountBps: 7000,
   minSteepness: 50,
   maxSteepness: 300,
-  defaultStartDiscountBps: 2000,
+  defaultStartDiscountBps: 1000,
   defaultSteepness: 100,
   defaultFloorPaise: 1000,
+  defaultFloorBps: 5000,
   excludedCategories: [],
 };
 
@@ -103,6 +105,10 @@ export function normalizeShopFloorPolicy(raw: unknown): ShopFloorPolicyConfig {
     defaultFloorPaise: Math.max(
       intOr('minFloorPaise', DEFAULT_FLOOR_POLICY.minFloorPaise),
       intOr('defaultFloorPaise', DEFAULT_FLOOR_POLICY.defaultFloorPaise),
+    ),
+    defaultFloorBps: Math.min(
+      9000,
+      Math.max(1000, intOr('defaultFloorBps', DEFAULT_FLOOR_POLICY.defaultFloorBps ?? 5000)),
     ),
     excludedCategories: rawExcluded.map((c) => c.trim().toLowerCase()),
   };

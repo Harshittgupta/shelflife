@@ -476,6 +476,27 @@ export function createAppServer(options: AppServerOptions): Server {
           return;
         }
 
+        const buyerMatchesMatch = /^\/buyers\/([^/]+)\/matches$/.exec(url.pathname);
+        if (method === 'GET' && buyerMatchesMatch) {
+          const buyerId = decodeURIComponent(buyerMatchesMatch[1] ?? '');
+          const result = await claims.listBuyerMatches(buyerId);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        const buyerRunMatch = /^\/buyers\/([^/]+)\/run$/.exec(url.pathname);
+        if (method === 'POST' && buyerRunMatch) {
+          const buyerId = decodeURIComponent(buyerRunMatch[1] ?? '');
+          const result = await claims.processAutoClaims({
+            trigger: 'buyer_run_now',
+            targetBuyerId: buyerId,
+          });
+          await options.onClaimsChanged?.().catch(() => undefined);
+          const matches = await claims.listBuyerMatches(buyerId);
+          sendJson(res, 200, { ok: true, ...result, ...matches }, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
         if (method === 'GET' && url.pathname === '/shop/claims') {
           const session = await requireShopSession(req, options.readPool, nowFn(), res);
           if (!session) return;

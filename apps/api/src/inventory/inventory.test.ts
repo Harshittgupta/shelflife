@@ -475,12 +475,13 @@ describe.skipIf(!TEST_DATABASE_URL)(
 
       const pilotListing = listingsData.listings.find((l) => l.shopId === activeShopId);
       expect(pilotListing?.delistAtIst).toMatch(/\+05:30$/);
-      // Live price at t=0 matches computePricePaise (20% initial discount on 5000 = 4000 paise)
+      // Live price at t=0 matches computePricePaise (10% initial discount on 5000 = 4500 paise, floor 50% = 2500)
+      expect(pilotListing?.floorPaise).toBe(2500);
       expect(pilotListing?.currentPricePaise).toBe(
         computePricePaise(
           {
-            floorPaise: pilotListing?.floorPaise ?? 1000,
-            startDiscountBps: 2000,
+            floorPaise: pilotListing?.floorPaise ?? 2500,
+            startDiscountBps: 1000,
             steepness: 100,
           },
           {

@@ -327,9 +327,13 @@ export async function createBatchCapture(
       maxSteepness: shopPolicy.maxSteepness,
       shopMinFloorPaise: shopPolicy.minFloorPaise,
     };
+    const pctFloorPaise = Math.max(
+      100,
+      Math.round((input.listPricePaise * (shopPolicy.defaultFloorBps ?? 5000)) / 10_000),
+    );
     const requestedFloor = Math.min(
       input.listPricePaise,
-      Math.max(shopPolicy.minFloorPaise, input.floorPaise ?? shopPolicy.defaultFloorPaise),
+      Math.max(shopPolicy.minFloorPaise, input.floorPaise ?? pctFloorPaise),
     );
     const pricingProposal = evaluatePriceProposal(
       {

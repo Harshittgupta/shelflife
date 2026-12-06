@@ -77,6 +77,22 @@ export interface BuyerOrderView extends PublicClaimView {
   pickupCode: string | null;
 }
 
+export interface BuyerListingVerdict {
+  listingId: string;
+  shopName: string;
+  shopBadge: string | null;
+  productName: string;
+  category: string;
+  qty: number;
+  currentPricePaise: number;
+  listPricePaise: number;
+  totalLotPaise: number;
+  eligible: boolean;
+  matchQty: number;
+  lotValuePaise: number;
+  reason: string;
+}
+
 export interface ClaimsTickSummary {
   updatedListingPrices: number;
   refundedExpiredOrders: number;
@@ -92,6 +108,12 @@ export interface ClaimsTickSummary {
     escrowState: string;
     fundingTxId: string | null;
     reason: string;
+  }>;
+  errors?: Array<{
+    orderId?: string | undefined;
+    buyerId: string;
+    listingId: string;
+    message: string;
   }>;
 }
 
@@ -400,6 +422,7 @@ export class ClaimsCoordinator {
     nowMs?: number | undefined;
     trigger?: string | undefined;
     exchangeRate?: MirrorExchangeRate | undefined;
+    targetBuyerId?: string | undefined;
   }): Promise<ClaimsTickSummary> {
     const run = this.claimsQueue.then(
       () => this.executeAutoClaimsLocked(opts),
@@ -409,14 +432,38 @@ export class ClaimsCoordinator {
     return run;
   }
 
+  private async cancelPreEscrowOrder(orderId: string, listingId: string): Promise<void> {
+    await this.writePool.query(
+      "UPDATE orders SET status = 'Cancelled' WHERE id = $1 AND status = 'Created'",
+      [orderId],
+    );
+    await this.writePool.query(
+      "UPDATE listings SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'sold_out'",
+      [listingId],
+    );
+  }
+
   private async executeAutoClaimsLocked(opts?: {
     nowMs?: number | undefined;
     trigger?: string | undefined;
     exchangeRate?: MirrorExchangeRate | undefined;
+    targetBuyerId?: string | undefined;
   }): Promise<ClaimsTickSummary> {
     const nowMs = opts?.nowMs ?? this.nowFn();
     const trigger = opts?.trigger ?? 'market_loop_tick';
     {
+      // Cancel any stale orphaned Created orders that never created an escrow account so they do not trap stock or budget.
+      const orphanedRes = await this.writePool.query<{ id: string; listing_id: string }>(
+        `SELECT o.id, o.listing_id
+           FROM orders o
+          WHERE o.status = 'Created'
+            AND o.rail = 'hedera_escrow'
+            AND NOT EXISTS (SELECT 1 FROM escrow_accounts e WHERE e.order_id = o.id)`,
+      );
+      for (const orphan of orphanedRes.rows) {
+        await this.cancelPreEscrowOrder(orphan.id, orphan.listing_id);
+      }
+
       const updatedListingPrices = await this.recomputeActiveListingPrices(nowMs);
       const refundedExpiredOrders = await this.refundExpiredClaims(nowMs);
 
@@ -495,7 +542,11 @@ export class ClaimsCoordinator {
 
       const exchangeRate = opts?.exchangeRate ?? (await this.mirrorNode.fetchNetworkExchangeRate());
       const createdClaims: ClaimsTickSummary['createdClaims'] = [];
+      const errors: NonNullable<ClaimsTickSummary['errors']> = [];
       const defaultBuyerAccount = this.signer?.getAccountId('buyer') ?? null;
+      const filteredBuyers = opts?.targetBuyerId
+        ? buyersRes.rows.filter((b) => b.id === opts.targetBuyerId)
+        : buyersRes.rows;
 
       for (const listing of listingsRes.rows) {
         const availableQty = Number(listing.available_qty);
@@ -510,7 +561,7 @@ export class ClaimsCoordinator {
         const pickupDeadlineMs =
           listing.params.pickupDeadlineMs ?? expiryAtMs - margins.minHandoffWindowMs;
 
-        for (const buyer of buyersRes.rows) {
+        for (const buyer of filteredBuyers) {
           const rules = normalizeBuyerRules(buyer.rules, buyer.daily_limit_paise);
           const spentToday = spentMap.get(buyer.id) ?? 0;
 
@@ -633,83 +684,97 @@ export class ClaimsCoordinator {
           let escrowRecord: EscrowRecord | null = null;
           let fundingTxId: string | null = null;
           if (this.coordinator) {
-            const createdEscrow = await this.coordinator.createOrderEscrowAccount({
-              orderId: inserted.orderId,
-              asset: 'HBAR',
-              amountBaseUnits: amountTinybars,
-              idempotencyKey: `claim-create:${inserted.orderId}`,
-              inrPerUsd: this.inrPerUsd,
-              orderAmountPaise: totalPaise,
-              buyerAccount: buyerHederaAccount ?? undefined,
-              isInternalDemoOrder,
-            });
-            escrowRecord = createdEscrow.escrow;
-            await this.writePool.query(
-              `UPDATE escrow_accounts
-                  SET create_tx_id = $2,
-                      associate_tx_id = $3
-                WHERE id = $1`,
-              [
-                escrowRecord.id,
-                toMirrorTransactionId(createdEscrow.createTxId),
-                toMirrorTransactionId(createdEscrow.associateTxId),
-              ],
-            );
-
-            if (this.fundEscrowFn && buyerHederaAccount) {
-              const funded = await this.fundEscrowFn({
+            try {
+              const createdEscrow = await this.coordinator.createOrderEscrowAccount({
                 orderId: inserted.orderId,
-                escrowAccountId: escrowRecord.hederaAccount,
-                amountTinybars,
-                buyerAccountId: buyerHederaAccount,
+                asset: 'HBAR',
+                amountBaseUnits: amountTinybars,
+                idempotencyKey: `claim-create:${inserted.orderId}`,
                 inrPerUsd: this.inrPerUsd,
                 orderAmountPaise: totalPaise,
+                buyerAccount: buyerHederaAccount ?? undefined,
+                isInternalDemoOrder,
               });
-              fundingTxId = toMirrorTransactionId(funded.txId);
+              escrowRecord = createdEscrow.escrow;
               await this.writePool.query(
-                'UPDATE escrow_accounts SET funding_tx_id = $2 WHERE id = $1',
-                [escrowRecord.id, fundingTxId],
+                `UPDATE escrow_accounts
+                    SET create_tx_id = $2,
+                        associate_tx_id = $3
+                  WHERE id = $1`,
+                [
+                  escrowRecord.id,
+                  toMirrorTransactionId(createdEscrow.createTxId),
+                  toMirrorTransactionId(createdEscrow.associateTxId),
+                ],
               );
 
-              let fundedConfirmed = false;
-              for (let attempt = 0; attempt < this.mirrorPollAttempts; attempt += 1) {
-                const verifyRes = await this.coordinator.verifyEscrowFunding({
-                  escrowId: escrowRecord.id,
-                  idempotencyKey: `claim-fund:${inserted.orderId}`,
+              if (this.fundEscrowFn && buyerHederaAccount) {
+                const funded = await this.fundEscrowFn({
+                  orderId: inserted.orderId,
+                  escrowAccountId: escrowRecord.hederaAccount,
+                  amountTinybars,
+                  buyerAccountId: buyerHederaAccount,
+                  inrPerUsd: this.inrPerUsd,
+                  orderAmountPaise: totalPaise,
                 });
-                escrowRecord = verifyRes.escrow;
-                if (verifyRes.outcome === 'funded') {
-                  fundedConfirmed = true;
-                  break;
-                }
-                if (verifyRes.outcome === 'rejected_refunded') {
-                  throw new EscrowPolicyViolationError(verifyRes.reason);
-                }
-                if (attempt + 1 < this.mirrorPollAttempts && this.mirrorPollIntervalMs > 0) {
-                  await new Promise((r) => setTimeout(r, this.mirrorPollIntervalMs));
-                }
-              }
-
-              if (!fundedConfirmed) {
-                throw new Error(
-                  `Escrow funding tx ${fundingTxId} not yet visible on Mirror Node for ${escrowRecord.hederaAccount}`,
+                fundingTxId = toMirrorTransactionId(funded.txId);
+                await this.writePool.query(
+                  'UPDATE escrow_accounts SET funding_tx_id = $2 WHERE id = $1',
+                  [escrowRecord.id, fundingTxId],
                 );
+
+                let fundedConfirmed = false;
+                for (let attempt = 0; attempt < this.mirrorPollAttempts; attempt += 1) {
+                  const verifyRes = await this.coordinator.verifyEscrowFunding({
+                    escrowId: escrowRecord.id,
+                    idempotencyKey: `claim-fund:${inserted.orderId}`,
+                  });
+                  escrowRecord = verifyRes.escrow;
+                  if (verifyRes.outcome === 'funded') {
+                    fundedConfirmed = true;
+                    break;
+                  }
+                  if (verifyRes.outcome === 'rejected_refunded') {
+                    throw new EscrowPolicyViolationError(verifyRes.reason);
+                  }
+                  if (attempt + 1 < this.mirrorPollAttempts && this.mirrorPollIntervalMs > 0) {
+                    await new Promise((r) => setTimeout(r, this.mirrorPollIntervalMs));
+                  }
+                }
+
+                if (!fundedConfirmed) {
+                  throw new Error(
+                    `Escrow funding tx ${fundingTxId} not yet visible on Mirror Node for ${escrowRecord.hederaAccount}`,
+                  );
+                }
+
+                await this.writePool.query("UPDATE orders SET status = 'Funded' WHERE id = $1", [
+                  inserted.orderId,
+                ]);
+
+                const pickupCode = this.getPickupCode(inserted.orderId, inserted.createdAtIso);
+                const claimed = await this.escrowService.issueHandoffClaimed({
+                  escrowId: escrowRecord.id,
+                  idempotencyKey: `claim-code:${inserted.orderId}`,
+                  codeHash: sha256Hex(pickupCode),
+                });
+                escrowRecord = claimed.escrow;
+                await this.writePool.query("UPDATE orders SET status = 'Claimed' WHERE id = $1", [
+                  inserted.orderId,
+                ]);
               }
-
-              await this.writePool.query("UPDATE orders SET status = 'Funded' WHERE id = $1", [
-                inserted.orderId,
-              ]);
-
-              const pickupCode = this.getPickupCode(inserted.orderId, inserted.createdAtIso);
-              const claimed = await this.escrowService.issueHandoffClaimed({
-                escrowId: escrowRecord.id,
-                idempotencyKey: `claim-code:${inserted.orderId}`,
-                codeHash: sha256Hex(pickupCode),
+            } catch (err: unknown) {
+              if (!escrowRecord) {
+                await this.cancelPreEscrowOrder(inserted.orderId, listing.listing_id);
+                spentMap.set(buyer.id, spentToday);
+              }
+              errors.push({
+                orderId: inserted.orderId,
+                buyerId: buyer.id,
+                listingId: listing.listing_id,
+                message: err instanceof Error ? err.message : 'Escrow creation/funding failed',
               });
-              escrowRecord = claimed.escrow;
-              await this.writePool.query("UPDATE orders SET status = 'Claimed' WHERE id = $1", [
-                inserted.orderId,
-              ]);
+              continue;
             }
           }
 
@@ -730,7 +795,7 @@ export class ClaimsCoordinator {
         }
       }
 
-      return { updatedListingPrices, refundedExpiredOrders, createdClaims };
+      return { updatedListingPrices, refundedExpiredOrders, createdClaims, errors };
     }
   }
 
@@ -909,6 +974,7 @@ export class ClaimsCoordinator {
       buyer_id: string;
       buyer_name: string | null;
       buyer_type: string;
+      buyer_account: string | null;
       deadline: Date;
       created_at: Date;
       create_tx_id: string | null;
@@ -923,6 +989,7 @@ export class ClaimsCoordinator {
               e.hedera_account AS escrow_account, e.state AS escrow_state,
               s.id AS shop_id, s.name AS shop_name, s.shop_type,
               byr.id AS buyer_id, byr.name AS buyer_name, byr.buyer_type,
+              byr.hedera_account AS buyer_account,
               o.deadline, o.created_at,
               e.create_tx_id, e.associate_tx_id, e.funding_tx_id, e.release_tx_id, e.refund_tx_id
          FROM orders o
@@ -957,7 +1024,9 @@ export class ClaimsCoordinator {
       buyerName: r.buyer_name?.trim() || r.buyer_id.slice(0, 8),
       buyerType: r.buyer_type,
       buyerBadge: buyerBadgeForType(r.buyer_type),
-      internalDemoOrder: r.buyer_type === 'team_demo',
+      internalDemoOrder:
+        r.buyer_type === 'team_demo' ||
+        Boolean(r.buyer_account && this.ourAccounts.has(r.buyer_account)),
       deadlineIst: formatIstIso(r.deadline.getTime()),
       createdAt: r.created_at.toISOString(),
       createTxId: r.create_tx_id,
@@ -998,6 +1067,131 @@ export class ClaimsCoordinator {
         };
       });
     return { orders };
+  }
+
+  /** Evaluate all active listings against a specific buyer's deterministic rules (`/buyer`). */
+  async listBuyerMatches(
+    buyerId: string,
+    nowMs = this.nowFn(),
+  ): Promise<{ listings: BuyerListingVerdict[] }> {
+    const currentIstDay = getIstCalendarDay(nowMs);
+    const buyerRes = await this.readPool.query<{
+      id: string;
+      status: string;
+      daily_limit_paise: number;
+      rules: unknown;
+      spent_today_paise: string;
+    }>(
+      `SELECT byr.id, byr.status, byr.daily_limit_paise, byr.rules,
+              COALESCE((
+                SELECT SUM(o.qty * o.price_paise)::text
+                  FROM orders o
+                 WHERE o.buyer_id = byr.id
+                   AND o.status NOT IN ('Expired', 'Refunded', 'Cancelled')
+                   AND to_char(o.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') = $2
+              ), '0') AS spent_today_paise
+         FROM buyers byr
+        WHERE byr.id = $1`,
+      [buyerId, currentIstDay],
+    );
+    const buyer = buyerRes.rows[0];
+    if (!buyer) {
+      throw new InventoryError('Buyer not found', 404);
+    }
+
+    const listingsRes = await this.readPool.query<{
+      listing_id: string;
+      shop_name: string | null;
+      shop_type: string;
+      shop_status: string;
+      cold_chain_approved: boolean;
+      floor_policy: Record<string, unknown>;
+      product_name: string;
+      category: string;
+      date_type: DateType;
+      expiry_date: string;
+      list_price_paise: number;
+      current_price_paise: number;
+      available_qty: string;
+      params: { floorPaise: number; pickupDeadlineMs?: number };
+    }>(
+      `SELECT l.id AS listing_id, s.name AS shop_name, s.shop_type, s.status AS shop_status,
+              s.cold_chain_approved, s.floor_policy, p.name AS product_name, p.category,
+              b.date_type, b.expiry_date::text AS expiry_date,
+              l.list_price_paise, l.current_price_paise, l.params,
+              GREATEST(b.qty - COALESCE((
+                SELECT SUM(o.qty)
+                  FROM orders o
+                  JOIN listings l2 ON l2.id = o.listing_id
+                 WHERE l2.batch_id = b.id
+                   AND o.status NOT IN ('Expired', 'Refunded', 'Cancelled')
+              ), 0), 0)::text AS available_qty
+         FROM listings l
+         JOIN batches b ON b.id = l.batch_id
+         JOIN shops s ON s.id = b.shop_id
+         JOIN products p ON p.id = b.product_id
+        WHERE l.status = 'active'
+        ORDER BY l.created_at DESC`,
+    );
+
+    const rules = normalizeBuyerRules(buyer.rules, buyer.daily_limit_paise);
+    const spentToday = Number(buyer.spent_today_paise);
+
+    const listings: BuyerListingVerdict[] = listingsRes.rows
+      .filter((row) => Number(row.available_qty) > 0)
+      .map((row) => {
+        const availableQty = Number(row.available_qty);
+        const excludedRaw = row.floor_policy['excludedCategories'];
+        const shopExcludedCategories = Array.isArray(excludedRaw)
+          ? excludedRaw.filter((c): c is string => typeof c === 'string')
+          : [];
+        const expiryAtMs = parseIstExpiryDateMs(row.expiry_date);
+        const margins = getShelfMargins(row.date_type, this.policyConfig);
+        const pickupDeadlineMs =
+          row.params.pickupDeadlineMs ?? expiryAtMs - margins.minHandoffWindowMs;
+
+        const match = evaluateBuyerRuleForListing(
+          {
+            buyerStatus: buyer.status,
+            rules,
+            buyerSpentTodayPaise: spentToday,
+            buyerSpentDayIst: currentIstDay,
+            listing: {
+              shopStatus: row.shop_status as 'active' | 'pending' | 'suspended',
+              shopColdChainApproved: row.cold_chain_approved,
+              shopExcludedCategories,
+              category: row.category,
+              dateType: row.date_type,
+              expiryDate: row.expiry_date,
+              nowMs,
+              pickupDeadlineMs,
+              listPricePaise: row.list_price_paise,
+              pricePaise: row.current_price_paise,
+              floorPaise: row.params.floorPaise,
+              availableQty,
+            },
+          },
+          this.policyConfig,
+        );
+
+        return {
+          listingId: row.listing_id,
+          shopName: row.shop_name?.trim() || 'Shop',
+          shopBadge: shopBadgeForType(row.shop_type),
+          productName: row.product_name,
+          category: row.category,
+          qty: availableQty,
+          currentPricePaise: row.current_price_paise,
+          listPricePaise: row.list_price_paise,
+          totalLotPaise: availableQty * row.current_price_paise,
+          eligible: match.eligible,
+          matchQty: match.qty,
+          lotValuePaise: match.lotValuePaise,
+          reason: match.reason,
+        };
+      });
+
+    return { listings };
   }
 
   /** List active/recent claimed orders belonging to a specific shop (for `/shop` handoff confirmation). */

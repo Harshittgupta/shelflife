@@ -498,6 +498,28 @@ describe.skipIf(!TEST_DATABASE_URL)(
         true,
       );
 
+      // Re-submitting the pickup code after release must NOT double-release (409 Conflict)
+      const secondReleaseRes = await fetch(`${baseUrl}/orders/${claim1?.orderId ?? ''}/handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shopToken}` },
+        body: JSON.stringify({ pickupCode, buyerConfirmed: true }),
+      });
+      expect(secondReleaseRes.status).toBe(409);
+      expect(transferSubmissions.length).toBe(1);
+
+      // /buyers/:id/matches shows why remaining listings are eligible or blocked
+      const matchesRes = await fetch(`${baseUrl}/buyers/${buyerId}/matches`);
+      expect(matchesRes.status).toBe(200);
+      const matchesBody = (await matchesRes.json()) as {
+        listings: Array<{ productName: string; eligible: boolean; reason: string }>;
+      };
+      expect(
+        matchesBody.listings.some((l) => l.productName === 'Small Cookies Lot' && !l.eligible),
+      ).toBe(true);
+      expect(
+        matchesBody.listings.some((l) => l.productName === 'Budget Blocking Lot' && !l.eligible),
+      ).toBe(true);
+
       // Verify internalDemoOrder fee & decision outbox events were recorded
       const outboxRes = await pools.readPool.query<{
         event: string;
@@ -509,11 +531,10 @@ describe.skipIf(!TEST_DATABASE_URL)(
       expect(feeEvt?.payload['internalDemoOrder']).toBe(true);
       expect(feeEvt?.payload['buyerAccount']).toBe('0.0.11747967');
 
-      // 3) Timeout refund test: advance IST day to reset buyer budget, claim the waiting lot, then pass deadline
+      // 3) Timeout refund test: advance IST day to reset buyer budget, trigger via POST /buyers/:id/run, then pass deadline
       nowMs = Date.parse('2026-12-07T19:00:00.000Z'); // 2026-12-08 00:30 IST (new IST day)
-      const claimBeforeTimeoutRes = await fetch(`${baseUrl}/admin/claims/run-tick`, {
+      const claimBeforeTimeoutRes = await fetch(`${baseUrl}/buyers/${buyerId}/run`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
       });
       const claimTimeout = (await claimBeforeTimeoutRes.json()) as {
         createdClaims: Array<{ orderId: string }>;

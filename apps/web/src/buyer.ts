@@ -48,6 +48,22 @@ interface BuyerOrderView {
   };
 }
 
+interface BuyerListingVerdictView {
+  listingId: string;
+  shopName: string;
+  shopBadge: string | null;
+  productName: string;
+  category: string;
+  qty: number;
+  currentPricePaise: number;
+  listPricePaise: number;
+  totalLotPaise: number;
+  eligible: boolean;
+  matchQty: number;
+  lotValuePaise: number;
+  reason: string;
+}
+
 const API_BASE =
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.['VITE_API_URL'] ??
   '';
@@ -81,6 +97,7 @@ function initBuyerApp(): void {
   let buyers: BuyerView[] = [];
   let selectedBuyerId = '';
   let orders: BuyerOrderView[] = [];
+  let availableListings: BuyerListingVerdictView[] = [];
   let viewTab: 'orders' | 'register' = 'orders';
   let busy = false;
   let errorText = '';
@@ -105,10 +122,27 @@ function initBuyerApp(): void {
         selectedBuyerId = buyers[0].id;
       }
       if (selectedBuyerId) {
-        await loadOrders(selectedBuyerId);
+        await Promise.all([loadOrders(selectedBuyerId), loadMatches(selectedBuyerId)]);
       }
     } catch {
       buyers = [];
+    }
+    render();
+  }
+
+  async function loadMatches(buyerId: string): Promise<void> {
+    if (!buyerId) {
+      availableListings = [];
+      return;
+    }
+    try {
+      const res = await fetch(apiUrl(`/buyers/${encodeURIComponent(buyerId)}/matches`), {
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as { listings?: BuyerListingVerdictView[] };
+      availableListings = data.listings ?? [];
+    } catch {
+      availableListings = [];
     }
     render();
   }
@@ -128,6 +162,54 @@ function initBuyerApp(): void {
       orders = [];
     }
     render();
+  }
+
+  async function runBuyerAgentNow(buyerId: string): Promise<void> {
+    if (!buyerId || busy) return;
+    busy = true;
+    errorText = '';
+    statusNotice = 'Evaluating active listings and creating/funding Hedera escrow if eligible...';
+    render();
+    try {
+      const res = await fetch(apiUrl(`/buyers/${encodeURIComponent(buyerId)}/run`), {
+        method: 'POST',
+      });
+      const data = (await res.json()) as {
+        createdClaims?: Array<{
+          orderId: string;
+          qty: number;
+          totalPaise: number;
+          escrowAccount: string | null;
+          escrowState: string;
+        }>;
+        errors?: Array<{ message: string }>;
+        listings?: BuyerListingVerdictView[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error ?? `Agent run failed (HTTP ${String(res.status)})`);
+      }
+      if (data.listings) {
+        availableListings = data.listings;
+      }
+      const errs = data.errors ?? [];
+      const created = data.createdClaims ?? [];
+      if (errs.length > 0) {
+        errorText = errs.map((e) => e.message).join('; ');
+      }
+      const firstClaim = created[0];
+      if (firstClaim) {
+        statusNotice = `Claimed ${String(firstClaim.qty)} units (${formatInr(firstClaim.totalPaise)}) -> Escrow ${firstClaim.escrowAccount ?? ''} (${firstClaim.escrowState}).`;
+      } else if (!errorText) {
+        statusNotice = 'No eligible listings matched this buyer yet (see verdicts below).';
+      }
+      await loadOrders(buyerId);
+    } catch (err: unknown) {
+      errorText = err instanceof Error ? err.message : 'Run my agent failed';
+    } finally {
+      busy = false;
+      render();
+    }
   }
 
   function render(): void {
@@ -202,7 +284,7 @@ function initBuyerApp(): void {
 
         <section class="card">
           <div class="row">
-            <button type="button" id="tab-orders" class="${viewTab === 'orders' ? '' : 'secondary'}">Buyer Claims &amp; Pickup Codes</button>
+            <button type="button" id="tab-orders" class="${viewTab === 'orders' ? '' : 'secondary'}">My orders &amp; agent</button>
             <button type="button" id="tab-register" class="${viewTab === 'register' ? '' : 'secondary'}">Onboard New Buyer</button>
           </div>
 
@@ -221,10 +303,32 @@ function initBuyerApp(): void {
                   </div>`
                 : ''
             }
-            <div style="margin-top:12px;">
-              <button type="button" id="refresh-orders-btn" class="secondary">Refresh Orders &amp; Codes</button>
+            <div class="row" style="margin-top:12px;">
+              <button type="button" id="run-buyer-agent-btn" ${!selectedBuyerId || busy ? 'disabled' : ''}>Run my agent now</button>
+              <button type="button" id="refresh-orders-btn" class="secondary" ${busy ? 'disabled' : ''}>Refresh</button>
             </div>
+            <h2 style="margin:16px 0 6px; font-size:16px;">My orders</h2>
             ${ordersHtml}
+            <h2 style="margin:18px 0 6px; font-size:16px;">Available listings</h2>
+            ${
+              availableListings.length === 0
+                ? '<p class="status">No active listings right now.</p>'
+                : availableListings
+                    .map((item) => {
+                      const shopBadge = item.shopBadge
+                        ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${esc(item.shopBadge)}</span>`
+                        : '';
+                      const verdictBadge = item.eligible
+                        ? '<span class="badge" style="background:#e8f5e9; color:#0f5132;">Eligible now</span>'
+                        : '<span class="badge" style="background:#f1f3f5; color:#495057;">Not matched</span>';
+                      return `<div style="border-top:1px solid #e6ece8; padding-top:8px; margin-top:8px;">
+                        <strong>${esc(item.productName)}</strong> (${esc(item.category)}) · ${esc(item.shopName)}${shopBadge} ${verdictBadge}<br/>
+                        <small>Qty ${String(item.qty)} · Live ${esc(formatInr(item.currentPricePaise))}/unit (Lot ${esc(formatInr(item.totalLotPaise))})</small><br/>
+                        <small style="color:${item.eligible ? '#0f5132' : '#6c757d'};">${esc(item.reason)}</small>
+                      </div>`;
+                    })
+                    .join('')
+            }
           `
               : `
             <label for="regName">Buyer Name</label>
@@ -293,7 +397,10 @@ function initBuyerApp(): void {
     });
     root.querySelector<HTMLSelectElement>('#buyerSelect')?.addEventListener('change', (e) => {
       selectedBuyerId = (e.target as HTMLSelectElement).value;
-      void loadOrders(selectedBuyerId);
+      void Promise.all([loadOrders(selectedBuyerId), loadMatches(selectedBuyerId)]);
+    });
+    root.querySelector('#run-buyer-agent-btn')?.addEventListener('click', () => {
+      void runBuyerAgentNow(selectedBuyerId);
     });
     root.querySelector('#refresh-orders-btn')?.addEventListener('click', () => {
       void loadBuyers();
