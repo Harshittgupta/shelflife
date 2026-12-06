@@ -1008,7 +1008,11 @@ export function renderDashboardHtml(state: DashboardViewState): string {
       <div class="badges" style="align-items:center;">
         <span class="badge">Hedera testnet</span>
         <span class="badge badge-sepolia">ENS on Sepolia</span>
-        <a class="link-pill" href="/demo" style="margin-left:auto;">Live Demo (/demo)</a>
+        <div style="margin-left:auto; display:flex; gap:8px; flex-wrap:wrap;">
+          <a class="link-pill" href="/shop">Shop Capture (/shop)</a>
+          <a class="link-pill" href="/buyer">Buyer Portal (/buyer)</a>
+          <a class="link-pill" href="/demo">Live Demo (/demo)</a>
+        </div>
       </div>
       <h1>ShelfLife</h1>
       <p class="lead">
