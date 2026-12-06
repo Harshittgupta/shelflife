@@ -666,7 +666,7 @@ export async function getBatchPhotoBytes(readPool: Pool, batchId: string): Promi
   return res.rows[0]?.photo_bytes ?? null;
 }
 
-/** List active shops (safe public fields only; zero PII/UPI VPA/licence). */
+/** List active shops plus test-entry audit summary (safe public fields only; zero PII/UPI VPA/licence). */
 export async function listActiveShops(readPool: Pool): Promise<{
   shops: Array<{
     id: string;
@@ -676,9 +676,18 @@ export async function listActiveShops(readPool: Pool): Promise<{
     badge: string | null;
     status: string;
     coldChainApproved: boolean;
+    createdAt: string;
   }>;
   pilotCount: number;
   teamDemoCount: number;
+  testEntryCount: number;
+  testEntries: Array<{
+    id: string;
+    name: string;
+    shopType: ShopType;
+    status: string;
+    createdAt: string;
+  }>;
 }> {
   const res = await readPool.query<{
     id: string;
@@ -687,22 +696,37 @@ export async function listActiveShops(readPool: Pool): Promise<{
     shop_type: ShopType;
     status: string;
     cold_chain_approved: boolean;
+    created_at: Date;
   }>(
-    "SELECT id, name, ens_label, shop_type, status, cold_chain_approved FROM shops WHERE status = 'active' ORDER BY created_at ASC",
+    "SELECT id, name, ens_label, shop_type, status, cold_chain_approved, created_at FROM shops WHERE status IN ('active', 'test_entry') ORDER BY created_at ASC",
   );
-  const shops = res.rows.map((r) => ({
-    id: r.id,
-    name: r.name || r.ens_label || 'Shop',
-    ensLabel: r.ens_label,
-    shopType: r.shop_type,
-    badge: shopBadgeForType(r.shop_type),
-    status: r.status,
-    coldChainApproved: r.cold_chain_approved,
-  }));
+  const shops = res.rows
+    .filter((r) => r.status === 'active')
+    .map((r) => ({
+      id: r.id,
+      name: r.name || r.ens_label || 'Shop',
+      ensLabel: r.ens_label,
+      shopType: r.shop_type,
+      badge: shopBadgeForType(r.shop_type),
+      status: r.status,
+      coldChainApproved: r.cold_chain_approved,
+      createdAt: r.created_at.toISOString(),
+    }));
+  const testEntries = res.rows
+    .filter((r) => r.status === 'test_entry')
+    .map((r) => ({
+      id: r.id,
+      name: r.name || r.ens_label || 'Shop',
+      shopType: r.shop_type,
+      status: r.status,
+      createdAt: r.created_at.toISOString(),
+    }));
   return {
     shops,
     pilotCount: shops.filter((s) => s.shopType === 'pilot').length,
     teamDemoCount: shops.filter((s) => s.shopType === 'team_demo').length,
+    testEntryCount: testEntries.length,
+    testEntries,
   };
 }
 

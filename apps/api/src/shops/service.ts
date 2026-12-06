@@ -251,6 +251,7 @@ export async function listAdminShops(readPool: Pool): Promise<{
   shops: AdminShopSummary[];
   pilotCount: number;
   teamDemoCount: number;
+  testEntryCount: number;
 }> {
   const res = await readPool.query<{
     id: string;
@@ -288,9 +289,54 @@ export async function listAdminShops(readPool: Pool): Promise<{
     createdAt: r.created_at.toISOString(),
   }));
 
-  const pilotCount = shops.filter((s) => s.shopType === 'pilot').length;
-  const teamDemoCount = shops.filter((s) => s.shopType === 'team_demo').length;
-  return { shops, pilotCount, teamDemoCount };
+  const pilotCount = shops.filter(
+    (s) => s.shopType === 'pilot' && s.status !== 'test_entry',
+  ).length;
+  const teamDemoCount = shops.filter(
+    (s) => s.shopType === 'team_demo' && s.status !== 'test_entry',
+  ).length;
+  const testEntryCount = shops.filter((s) => s.status === 'test_entry').length;
+  return { shops, pilotCount, teamDemoCount, testEntryCount };
+}
+
+/** Mark a test/development shop as `test_entry` (kept for audit, excluded from pilot counts and listings). */
+export async function markShopAsTestEntry(
+  writePool: Pool,
+  shopId: string,
+): Promise<{ shop: PublicShopSummary }> {
+  const res = await writePool.query<{
+    id: string;
+    name: string;
+    ens_label: string | null;
+    shop_type: ShopType;
+    status: string;
+    cold_chain_approved: boolean;
+    floor_policy: unknown;
+    created_at: Date;
+  }>(
+    `UPDATE shops
+        SET status = 'test_entry'
+      WHERE id = $1
+      RETURNING id, name, ens_label, shop_type, status, cold_chain_approved, floor_policy, created_at`,
+    [shopId.trim()],
+  );
+  const r = res.rows[0];
+  if (!r) {
+    throw new InventoryError('Shop not found', 404);
+  }
+  return {
+    shop: {
+      id: r.id,
+      name: r.name || r.ens_label || 'Shop',
+      ensLabel: r.ens_label,
+      shopType: r.shop_type,
+      badge: shopBadgeForType(r.shop_type),
+      status: r.status,
+      coldChainApproved: r.cold_chain_approved,
+      floorPolicy: normalizeShopFloorPolicy(r.floor_policy),
+      createdAt: r.created_at.toISOString(),
+    },
+  };
 }
 
 /** Approve a pending shop, record `approved_by`/`approved_at`, store salted PIN hash, and return PIN once. */

@@ -180,6 +180,7 @@ export async function listAdminBuyers(readPool: Pool): Promise<{
   buyers: AdminBuyerSummary[];
   pilotCount: number;
   teamDemoCount: number;
+  testEntryCount: number;
 }> {
   const res = await readPool.query<BuyerDbRow>(
     `SELECT id, name, type, buyer_type, status, verified, hedera_account,
@@ -189,15 +190,42 @@ export async function listAdminBuyers(readPool: Pool): Promise<{
   );
   let pilotCount = 0;
   let teamDemoCount = 0;
+  let testEntryCount = 0;
   const buyers: AdminBuyerSummary[] = res.rows.map((row) => {
-    if (row.buyer_type === 'team_demo') teamDemoCount += 1;
+    if (row.status === 'test_entry') testEntryCount += 1;
+    else if (row.buyer_type === 'team_demo') teamDemoCount += 1;
     else pilotCount += 1;
     return {
       ...toPublicBuyerSummary(row),
       approvedBy: row.approved_by,
     };
   });
-  return { buyers, pilotCount, teamDemoCount };
+  return { buyers, pilotCount, teamDemoCount, testEntryCount };
+}
+
+/** Mark a test/development buyer as `test_entry` (kept for audit, excluded from pilot counts and matching). */
+export async function markBuyerAsTestEntry(
+  writePool: Pool,
+  buyerId: string,
+): Promise<{ buyer: AdminBuyerSummary }> {
+  const res = await writePool.query<BuyerDbRow>(
+    `UPDATE buyers
+        SET status = 'test_entry'
+      WHERE id = $1
+      RETURNING id, name, type, buyer_type, status, verified, hedera_account,
+                daily_limit_paise, rules, approved_by, approved_at, created_at`,
+    [buyerId.trim()],
+  );
+  const updated = res.rows[0];
+  if (!updated) {
+    throw new InventoryError('Buyer not found', 404);
+  }
+  return {
+    buyer: {
+      ...toPublicBuyerSummary(updated),
+      approvedBy: updated.approved_by,
+    },
+  };
 }
 
 export async function approveBuyer(
@@ -253,7 +281,20 @@ export async function approveBuyer(
 export async function listPublicBuyers(
   readPool: Pool,
   nowMs = Date.now(),
-): Promise<{ buyers: PublicBuyerSummary[]; pilotCount: number; teamDemoCount: number }> {
+): Promise<{
+  buyers: PublicBuyerSummary[];
+  pilotCount: number;
+  teamDemoCount: number;
+  testEntryCount: number;
+  testEntries: Array<{
+    id: string;
+    name: string;
+    type: string;
+    buyerType: BuyerOwnershipType;
+    status: string;
+    createdAt: string;
+  }>;
+}> {
   const currentIstDay = getIstCalendarDay(nowMs);
   const res = await readPool.query<BuyerDbRow>(
     `SELECT b.id, b.name, b.type, b.buyer_type, b.status, b.verified, b.hedera_account,
@@ -266,16 +307,43 @@ export async function listPublicBuyers(
                  AND to_char(o.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') = $1
             ), '0') AS spent_today_paise
        FROM buyers b
-      WHERE b.status = 'active'
+      WHERE b.status IN ('active', 'test_entry')
       ORDER BY b.created_at ASC, b.id ASC`,
     [currentIstDay],
   );
   let pilotCount = 0;
   let teamDemoCount = 0;
-  const buyers = res.rows.map((row) => {
+  const buyers: PublicBuyerSummary[] = [];
+  const testEntries: Array<{
+    id: string;
+    name: string;
+    type: string;
+    buyerType: BuyerOwnershipType;
+    status: string;
+    createdAt: string;
+  }> = [];
+
+  for (const row of res.rows) {
+    if (row.status === 'test_entry') {
+      testEntries.push({
+        id: row.id,
+        name: row.name?.trim() || row.type,
+        type: row.type,
+        buyerType: row.buyer_type,
+        status: row.status,
+        createdAt: row.created_at.toISOString(),
+      });
+      continue;
+    }
     if (row.buyer_type === 'team_demo') teamDemoCount += 1;
     else pilotCount += 1;
-    return toPublicBuyerSummary(row);
-  });
-  return { buyers, pilotCount, teamDemoCount };
+    buyers.push(toPublicBuyerSummary(row));
+  }
+  return {
+    buyers,
+    pilotCount,
+    teamDemoCount,
+    testEntryCount: testEntries.length,
+    testEntries,
+  };
 }

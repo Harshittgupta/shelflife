@@ -300,6 +300,13 @@ export interface AdminShopsResponse {
   shops: AdminShopView[];
   pilotCount: number;
   teamDemoCount: number;
+  testEntryCount?: number | undefined;
+}
+
+export interface PublicParticipantCounts {
+  pilotCount: number;
+  teamDemoCount: number;
+  testEntryCount?: number | undefined;
 }
 
 export interface DashboardViewState {
@@ -311,6 +318,8 @@ export interface DashboardViewState {
     | { status: 'loading' }
     | { status: 'error'; message: string }
     | { status: 'ready'; data: AgentsResponse };
+  shopsCountsState?: PublicParticipantCounts | undefined;
+  buyersCountsState?: PublicParticipantCounts | undefined;
   ensLookup?: EnsLookupViewState | undefined;
   listingsState?:
     | { status: 'loading' }
@@ -1006,6 +1015,25 @@ export function renderDashboardHtml(state: DashboardViewState): string {
         Agent books settle on Hedera testnet with verifiable HCS logs, while agent identities and payment preferences resolve from Sepolia ENSv2 records.
       </p>
       <p class="stat-sub">Hackathon prototype on Hedera testnet and Ethereum Sepolia — no mainnet assets.</p>
+      ${
+        state.shopsCountsState || state.buyersCountsState
+          ? `<div class="stat-sub" style="margin-top:8px;">
+              <strong>Live Participants:</strong>
+              Pilot shops: <strong>${String(state.shopsCountsState?.pilotCount ?? 0)}</strong> ·
+              Team demo shops: <strong>${String(state.shopsCountsState?.teamDemoCount ?? 0)}</strong> ·
+              Pilot buyers: <strong>${String(state.buyersCountsState?.pilotCount ?? 0)}</strong> ·
+              Team demo buyers: <strong>${String(state.buyersCountsState?.teamDemoCount ?? 0)}</strong>
+              ${
+                (state.shopsCountsState?.testEntryCount ?? 0) > 0 ||
+                (state.buyersCountsState?.testEntryCount ?? 0) > 0
+                  ? ` · <span class="muted">Test entries excluded: ${String(
+                      state.shopsCountsState?.testEntryCount ?? 0,
+                    )} shops, ${String(state.buyersCountsState?.testEntryCount ?? 0)} buyers</span>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
       ${
         state.hasAdminToken
           ? `<div class="admin-bar">

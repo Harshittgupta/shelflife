@@ -9,6 +9,7 @@ import {
   type DashboardViewState,
   type EnsResolveResponse,
   type ListingsResponse,
+  type PublicParticipantCounts,
   type QuotePaymentRequirementView,
 } from './dashboard-render.js';
 
@@ -132,26 +133,37 @@ function initDashboard(): void {
 
   async function refreshAll(): Promise<void> {
     const adminToken = readStoredAdminToken();
-    const [ledgerRes, agentsRes, quoteRes, listingsRes, claimsRes, adminShopsRes, adminBuyersRes] =
-      await Promise.allSettled([
-        fetch(apiUrl('/agent/ledger'), { cache: 'no-store' }),
-        fetch(apiUrl('/agents'), { cache: 'no-store' }),
-        fetch(apiUrl(quotePath), { cache: 'no-store' }),
-        fetch(apiUrl('/listings'), { cache: 'no-store' }),
-        fetch(apiUrl('/claims'), { cache: 'no-store' }),
-        adminToken
-          ? fetch(apiUrl('/admin/shops'), {
-              cache: 'no-store',
-              headers: { Authorization: `Bearer ${adminToken}` },
-            })
-          : Promise.resolve(null),
-        adminToken
-          ? fetch(apiUrl('/admin/buyers'), {
-              cache: 'no-store',
-              headers: { Authorization: `Bearer ${adminToken}` },
-            })
-          : Promise.resolve(null),
-      ]);
+    const [
+      ledgerRes,
+      agentsRes,
+      quoteRes,
+      listingsRes,
+      claimsRes,
+      shopsRes,
+      buyersRes,
+      adminShopsRes,
+      adminBuyersRes,
+    ] = await Promise.allSettled([
+      fetch(apiUrl('/agent/ledger'), { cache: 'no-store' }),
+      fetch(apiUrl('/agents'), { cache: 'no-store' }),
+      fetch(apiUrl(quotePath), { cache: 'no-store' }),
+      fetch(apiUrl('/listings'), { cache: 'no-store' }),
+      fetch(apiUrl('/claims'), { cache: 'no-store' }),
+      fetch(apiUrl('/shops'), { cache: 'no-store' }),
+      fetch(apiUrl('/buyers'), { cache: 'no-store' }),
+      adminToken
+        ? fetch(apiUrl('/admin/shops'), {
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        : Promise.resolve(null),
+      adminToken
+        ? fetch(apiUrl('/admin/buyers'), {
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        : Promise.resolve(null),
+    ]);
 
     if (ledgerRes.status === 'fulfilled') {
       if (ledgerRes.value.ok) {
@@ -231,6 +243,14 @@ function initDashboard(): void {
       };
     } else {
       state.claimsState = { status: 'error', message: 'Unavailable' };
+    }
+
+    if (shopsRes.status === 'fulfilled' && shopsRes.value.ok) {
+      state.shopsCountsState = (await shopsRes.value.json()) as PublicParticipantCounts;
+    }
+
+    if (buyersRes.status === 'fulfilled' && buyersRes.value.ok) {
+      state.buyersCountsState = (await buyersRes.value.json()) as PublicParticipantCounts;
     }
 
     if (

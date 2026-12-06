@@ -56,6 +56,7 @@ describe.skipIf(!TEST_DATABASE_URL)(
     let baseUrl = '';
     let nowMs = Date.parse('2026-12-06T06:00:00.000Z');
     let shopId = '';
+    let shopPin = '';
     let shopToken = '';
     let buyerId = '';
     let txSeq = 0;
@@ -250,6 +251,7 @@ describe.skipIf(!TEST_DATABASE_URL)(
         headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
       });
       const sPin = ((await sApprove.json()) as { pin: string }).pin;
+      shopPin = sPin;
       const sLogin = await fetch(`${baseUrl}/shops/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -338,14 +340,38 @@ describe.skipIf(!TEST_DATABASE_URL)(
     it('matches descending price only within rules/min lot/budget, issues hashed code, releases only on valid code, and refunds on timeout', async () => {
       if (!pools) throw new Error('pools not initialized');
 
-      // 1) Below RAIL_B_MIN_ORDER_PAISE lot (5 * 16,000 = 80,000 < 100,000) -> NOT claimed
+      // 1) Create a pilot buyer + small snacks lot below RAIL_B_MIN_ORDER_PAISE (5 * 16,000 = 80,000 < 100,000):
+      //    Real/pilot buyers MUST keep the Rs 1,000 minimum -> NOT claimed
+      const pilotBuyerCreate = await fetch(`${baseUrl}/buyers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Pilot Snacks Hostel',
+          type: 'hostel',
+          buyerType: 'pilot',
+          hederaAccount: '0.0.555999',
+          rules: {
+            categories: ['snacks'],
+            maxPricePerUnitPaise: 22_000,
+            minQty: 1,
+            dailyBudgetPaise: 500_000,
+          },
+        }),
+      });
+      expect(pilotBuyerCreate.status).toBe(201);
+      const pilotBuyerId = ((await pilotBuyerCreate.json()) as { buyer: { id: string } }).buyer.id;
+      await fetch(`${baseUrl}/admin/buyers/${pilotBuyerId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+
       await fetch(`${baseUrl}/batches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shopToken}` },
         body: JSON.stringify({
           shopId,
           productName: 'Small Cookies Lot',
-          category: 'bakery',
+          category: 'snacks',
           expiryDate: '2026-12-10',
           dateType: 'best_before',
           qty: 5,
@@ -355,6 +381,16 @@ describe.skipIf(!TEST_DATABASE_URL)(
           confirmed: true,
         }),
       });
+
+      const pilotMatchesRes = await fetch(`${baseUrl}/buyers/${pilotBuyerId}/matches`);
+      const pilotMatches = (await pilotMatchesRes.json()) as {
+        listings: Array<{ productName: string; eligible: boolean; reason: string }>;
+      };
+      const cookiesForPilot = pilotMatches.listings.find(
+        (l) => l.productName === 'Small Cookies Lot',
+      );
+      expect(cookiesForPilot?.eligible).toBe(false);
+      expect(cookiesForPilot?.reason).toContain('below RAIL_B_MIN_ORDER_PAISE');
 
       // 2) Eligible bulk lot starting ABOVE buyer max: listPrice 35,000 -> starts at 28,000 > 22,000 buyer max
       const bulkRes = await fetch(`${baseUrl}/batches`, {
@@ -557,6 +593,149 @@ describe.skipIf(!TEST_DATABASE_URL)(
       const refundedClaim = finalClaims.claims.find((c) => c.orderId === secondOrderId);
       expect(refundedClaim?.escrowState).toBe('Refunded');
       expect(refundedClaim?.refundTxId).toBeTruthy();
+
+      // 4) Internal demo exemption: team_demo shop + team_demo buyer IS exempt from RAIL_B_MIN_ORDER_PAISE.
+      //    Start above buyer max (29,000 * 0.8 = 23,200 > 22,000) so POST /batches doesn't claim yet,
+      //    then decay below max while lot remains < Rs 1,000 (floor 14,500 * 5 = 72,500 < 100,000).
+      nowMs = Date.parse('2026-12-09T19:00:00.000Z'); // 2026-12-10 00:30 IST
+      // Re-login after clock advance past initial session TTL
+      const reloginRes = await fetch(`${baseUrl}/shops/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shopId, pin: shopPin }),
+      });
+      expect(reloginRes.status).toBe(200);
+      shopToken = ((await reloginRes.json()) as { token: string }).token;
+
+      const miniBatchRes = await fetch(`${baseUrl}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shopToken}` },
+        body: JSON.stringify({
+          shopId,
+          productName: 'Internal Mini Bread Lot',
+          category: 'bakery',
+          expiryDate: '2026-12-12',
+          dateType: 'best_before',
+          qty: 5,
+          listPricePaise: 29_000, // starts at 23,200 > 22,000; floor 14,500
+          floorPaise: 14_500,
+          photoBase64: SAMPLE_JPEG_BASE64,
+          capturedBy: 'DemoShop',
+          confirmed: true,
+        }),
+      });
+      expect(miniBatchRes.status).toBe(201);
+      // Allow async on-listing processAutoClaims tick (no-op at 23,200 > 22,000) to settle
+      await fetch(`${baseUrl}/admin/claims/run-tick`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+
+      // Advance clock so price decays <= 22,000 (lot < 100,000)
+      nowMs = Date.parse('2026-12-10T07:00:00.000Z');
+      const demoMatches = (await (await fetch(`${baseUrl}/buyers/${buyerId}/matches`)).json()) as {
+        listings: Array<{
+          productName: string;
+          eligible: boolean;
+          lotValuePaise: number;
+          reason: string;
+        }>;
+      };
+      const miniBread = demoMatches.listings.find(
+        (l) => l.productName === 'Internal Mini Bread Lot',
+      );
+      expect(miniBread?.eligible).toBe(true);
+      expect(miniBread?.lotValuePaise).toBeLessThan(100_000);
+      expect(miniBread?.reason).toContain('internal demo order: minimum not applied');
+
+      const exemptRunRes = await fetch(`${baseUrl}/buyers/${buyerId}/run`, { method: 'POST' });
+      const exemptRun = (await exemptRunRes.json()) as {
+        createdClaims: Array<{ totalPaise: number; escrowState: string; reason: string }>;
+      };
+      expect(exemptRun.createdClaims.length).toBe(1);
+      expect(exemptRun.createdClaims[0]?.totalPaise).toBeLessThan(100_000);
+      expect(exemptRun.createdClaims[0]?.escrowState).toBe('Claimed');
+      expect(exemptRun.createdClaims[0]?.reason).toContain(
+        'internal demo order: minimum not applied',
+      );
+
+      // 5) test_entry exclusion: marking a pilot buyer & shop as test_entry excludes them from counts, listings, and matches
+      const testShopCreate = await fetch(`${baseUrl}/shops`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shopName: 'Stale Dev Shop',
+          shopType: 'pilot',
+          fssaiLicence: '99887766554433',
+          upiId: 'devshop@okicici',
+        }),
+      });
+      const devShopId = ((await testShopCreate.json()) as { shop: { id: string } }).shop.id;
+      const devApprove = (await (
+        await fetch(`${baseUrl}/admin/shops/${devShopId}/approve`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+        })
+      ).json()) as { pin: string };
+      const devToken = (
+        (await (
+          await fetch(`${baseUrl}/shops/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ shopId: devShopId, pin: devApprove.pin }),
+          })
+        ).json()) as { token: string }
+      ).token;
+      await fetch(`${baseUrl}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${devToken}` },
+        body: JSON.stringify({
+          shopId: devShopId,
+          productName: 'Dev Hidden Biscuit',
+          category: 'snacks',
+          expiryDate: '2026-12-12',
+          dateType: 'best_before',
+          qty: 5,
+          listPricePaise: 10_000,
+          photoBase64: SAMPLE_JPEG_BASE64,
+          capturedBy: 'Dev',
+          confirmed: true,
+        }),
+      });
+
+      const markShopRes = await fetch(`${baseUrl}/admin/shops/${devShopId}/test-entry`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(markShopRes.status).toBe(200);
+      const markBuyerRes = await fetch(`${baseUrl}/admin/buyers/${pilotBuyerId}/test-entry`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(markBuyerRes.status).toBe(200);
+
+      const shopsPublic = (await (await fetch(`${baseUrl}/shops`)).json()) as {
+        pilotCount: number;
+        testEntryCount: number;
+        testEntries: Array<{ id: string }>;
+      };
+      expect(shopsPublic.pilotCount).toBe(0);
+      expect(shopsPublic.testEntryCount).toBe(1);
+      expect(shopsPublic.testEntries[0]?.id).toBe(devShopId);
+
+      const buyersPublic = (await (await fetch(`${baseUrl}/buyers`)).json()) as {
+        pilotCount: number;
+        testEntryCount: number;
+      };
+      expect(buyersPublic.pilotCount).toBe(0);
+      expect(buyersPublic.testEntryCount).toBe(1);
+
+      const publicListings = (await (await fetch(`${baseUrl}/listings`)).json()) as {
+        listings: Array<{ productName: string }>;
+      };
+      expect(publicListings.listings.some((l) => l.productName === 'Dev Hidden Biscuit')).toBe(
+        false,
+      );
     });
   },
 );

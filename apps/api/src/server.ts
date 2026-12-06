@@ -10,6 +10,7 @@ import {
   createPendingBuyer,
   listAdminBuyers,
   listPublicBuyers,
+  markBuyerAsTestEntry,
   type CreateBuyerInput,
 } from './buyers/service.js';
 import { ClaimsCoordinator } from './claims/service.js';
@@ -29,6 +30,7 @@ import {
   createPendingShop,
   listAdminShops,
   loginShopWithPin,
+  markShopAsTestEntry,
   verifyShopSession,
   type CreateShopInput,
   type ShopFloorPolicyConfig,
@@ -400,6 +402,15 @@ export function createAppServer(options: AppServerOptions): Server {
           return;
         }
 
+        const testShopMatch = /^\/admin\/shops\/([^/]+)\/test-entry$/.exec(url.pathname);
+        if (method === 'POST' && testShopMatch) {
+          if (!requireAdminToken(req, options, res)) return;
+          const shopId = decodeURIComponent(testShopMatch[1] ?? '');
+          const result = await markShopAsTestEntry(options.writePool, shopId);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
         if (method === 'GET' && url.pathname === '/shops') {
           const result = await listActiveShops(options.readPool);
           sendJson(res, 200, result);
@@ -458,6 +469,15 @@ export function createAppServer(options: AppServerOptions): Server {
             hederaAccount:
               typeof body['hederaAccount'] === 'string' ? body['hederaAccount'] : undefined,
           });
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        const testBuyerMatch = /^\/admin\/buyers\/([^/]+)\/test-entry$/.exec(url.pathname);
+        if (method === 'POST' && testBuyerMatch) {
+          if (!requireAdminToken(req, options, res)) return;
+          const buyerId = decodeURIComponent(testBuyerMatch[1] ?? '');
+          const result = await markBuyerAsTestEntry(options.writePool, buyerId);
           sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
           return;
         }

@@ -95,6 +95,8 @@ export interface ClaimPolicyInput extends ListingPolicyInput {
   buyerSpentDayIst?: string | undefined;
   /** Payment rail requested for this claim (§4.6, §4.14). */
   rail?: PaymentRail | undefined;
+  /** True only when both shop and buyer are internal `team_demo` / `OUR_ACCOUNTS` (exempt from `RAIL_B_MIN_ORDER_PAISE`). */
+  exemptFromRailBMin?: boolean | undefined;
 }
 
 function normalizeCategory(value: string): string {
@@ -404,7 +406,11 @@ export function evaluateClaimPolicy(
   const orderTotalPaise = Number(totalBig);
 
   const railBMinPaise = config.railBMinOrderPaise ?? DEFAULT_RAIL_B_MIN_ORDER_PAISE;
-  if (input.rail === 'hedera_escrow' && orderTotalPaise < railBMinPaise) {
+  if (
+    input.rail === 'hedera_escrow' &&
+    !input.exemptFromRailBMin &&
+    orderTotalPaise < railBMinPaise
+  ) {
     reasons.push({
       code: 'ORDER_BELOW_RAIL_B_MIN',
       message: `Rail B order total ${String(orderTotalPaise)} paise is below RAIL_B_MIN_ORDER_PAISE (${String(railBMinPaise)} paise); smaller orders must use UPI`,
@@ -450,6 +456,8 @@ export interface BuyerListingMatchInput {
   buyerSpentTodayPaise: number;
   buyerSpentDayIst?: string | undefined;
   listing: ListingPolicyInput;
+  /** True only when both shop and buyer are `team_demo` / `OUR_ACCOUNTS` (exempt from `RAIL_B_MIN_ORDER_PAISE`). */
+  exemptFromRailBMin?: boolean | undefined;
 }
 
 export type BuyerListingMatchResult =
@@ -500,6 +508,9 @@ export function evaluateBuyerRuleForListing(
     };
   }
 
+  const withExemptionNote = (msg: string): string =>
+    input.exemptFromRailBMin ? `${msg} (internal demo order: minimum not applied)` : msg;
+
   const allowedCats = new Set(rules.categories.map(normalizeCategory).filter(Boolean));
   if (
     allowedCats.size > 0 &&
@@ -510,7 +521,7 @@ export function evaluateBuyerRuleForListing(
       eligible: false,
       qty: 0,
       lotValuePaise: 0,
-      reason: `Category "${listing.category}" not in buyer categories`,
+      reason: withExemptionNote(`Category "${listing.category}" not in buyer categories`),
     };
   }
 
@@ -519,7 +530,9 @@ export function evaluateBuyerRuleForListing(
       eligible: false,
       qty: 0,
       lotValuePaise: 0,
-      reason: `Current price ${String(listing.pricePaise)} paise exceeds buyer max ${String(rules.maxPricePerUnitPaise)} paise`,
+      reason: withExemptionNote(
+        `Current price ${String(listing.pricePaise)} paise exceeds buyer max ${String(rules.maxPricePerUnitPaise)} paise`,
+      ),
     };
   }
 
@@ -528,7 +541,9 @@ export function evaluateBuyerRuleForListing(
       eligible: false,
       qty: 0,
       lotValuePaise: 0,
-      reason: `Available qty ${String(listing.availableQty)} is below buyer minQty ${String(rules.minQty)}`,
+      reason: withExemptionNote(
+        `Available qty ${String(listing.availableQty)} is below buyer minQty ${String(rules.minQty)}`,
+      ),
     };
   }
 
@@ -554,10 +569,11 @@ export function evaluateBuyerRuleForListing(
       eligible: false,
       qty: 0,
       lotValuePaise: 0,
-      reason:
+      reason: withExemptionNote(
         maxByBudget < rules.minQty
           ? 'Insufficient remaining buyer daily budget for minimum quantity'
           : 'Order per-order cap cannot fit minimum quantity',
+      ),
     };
   }
 
@@ -569,6 +585,7 @@ export function evaluateBuyerRuleForListing(
       buyerSpentTodayPaise: effectiveSpentToday,
       buyerSpentDayIst: currentIstDay,
       rail: 'hedera_escrow',
+      exemptFromRailBMin: input.exemptFromRailBMin,
     },
     config,
   );
@@ -577,7 +594,7 @@ export function evaluateBuyerRuleForListing(
       eligible: false,
       qty: 0,
       lotValuePaise: 0,
-      reason: policyDecision.reasons.map((r) => r.message).join('; '),
+      reason: withExemptionNote(policyDecision.reasons.map((r) => r.message).join('; ')),
     };
   }
 
@@ -586,6 +603,8 @@ export function evaluateBuyerRuleForListing(
     eligible: true,
     qty: claimQty,
     lotValuePaise,
-    reason: `Matched ${listing.category}: price ${String(listing.pricePaise)} <= buyer max ${String(rules.maxPricePerUnitPaise)} paise, qty ${String(claimQty)}, lot ${String(lotValuePaise)} paise >= Rail B min`,
+    reason: input.exemptFromRailBMin
+      ? `Matched ${listing.category}: price ${String(listing.pricePaise)} <= buyer max ${String(rules.maxPricePerUnitPaise)} paise, qty ${String(claimQty)}, lot ${String(lotValuePaise)} paise (internal demo order: minimum not applied)`
+      : `Matched ${listing.category}: price ${String(listing.pricePaise)} <= buyer max ${String(rules.maxPricePerUnitPaise)} paise, qty ${String(claimQty)}, lot ${String(lotValuePaise)} paise >= Rail B min`,
   };
 }

@@ -181,9 +181,10 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     // Re-running migrateUp is a no-op
     expect(await migrateUp(pools.writePool)).toEqual([]);
 
-    // Down reverts 0010..0001 and removes all tables
-    const reverted = await migrateDown(pools.writePool, 10);
+    // Down reverts 0011..0001 and removes all tables
+    const reverted = await migrateDown(pools.writePool, 11);
     expect(reverted).toEqual([
+      '0011_test_entry_status',
       '0010_buyers_claims_handoff',
       '0009_x402_idempotent_replay',
       '0008_shop_onboarding',
@@ -216,6 +217,7 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
       '0008_shop_onboarding',
       '0009_x402_idempotent_replay',
       '0010_buyers_claims_handoff',
+      '0011_test_entry_status',
     ]);
   });
 

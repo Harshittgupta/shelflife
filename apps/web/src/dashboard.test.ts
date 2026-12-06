@@ -469,6 +469,8 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
 
     const withVerifiedLookup = renderDashboardHtml({
       ...withClaimsAndDemoOrdersStateFixture(),
+      shopsCountsState: { pilotCount: 0, teamDemoCount: 1, testEntryCount: 4 },
+      buyersCountsState: { pilotCount: 0, teamDemoCount: 1, testEntryCount: 3 },
       ensLookup: {
         status: 'ready',
         query: 'market.fixture-agents.eth',
@@ -511,6 +513,7 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
     expect(withVerifiedLookup).toContain('Find this agent by name');
     expect(withVerifiedLookup).toContain('verified: 402 pay-to matches ENS');
     expect(withVerifiedLookup).toContain('https://example.test/quote');
+    expect(withVerifiedLookup).toContain('Test entries excluded: 4 shops, 3 buyers');
   });
 });
 

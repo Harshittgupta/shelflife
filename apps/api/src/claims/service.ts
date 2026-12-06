@@ -150,6 +150,22 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+function isInternalDemoPair(params: {
+  buyerType: string;
+  buyerAccount: string | null;
+  shopType: string;
+  shopAccount: string | null;
+  ourAccounts: ReadonlySet<string>;
+}): boolean {
+  const buyerInternal =
+    params.buyerType === 'team_demo' ||
+    Boolean(params.buyerAccount && params.ourAccounts.has(params.buyerAccount.trim()));
+  const shopInternal =
+    params.shopType === 'team_demo' ||
+    Boolean(params.shopAccount && params.ourAccounts.has(params.shopAccount.trim()));
+  return buyerInternal && shopInternal;
+}
+
 function constantTimeHashEquals(aHex: string, bHex: string): boolean {
   const bufA = Buffer.from(aHex, 'utf8');
   const bufB = Buffer.from(bHex, 'utf8');
@@ -471,6 +487,8 @@ export class ClaimsCoordinator {
         listing_id: string;
         batch_id: string;
         shop_status: string;
+        shop_type: string;
+        shop_account: string | null;
         cold_chain_approved: boolean;
         floor_policy: Record<string, unknown>;
         category: string;
@@ -485,6 +503,7 @@ export class ClaimsCoordinator {
         };
       }>(
         `SELECT l.id AS listing_id, l.batch_id, s.status AS shop_status,
+                s.shop_type, s.hedera_account AS shop_account,
                 s.cold_chain_approved, s.floor_policy, p.category,
                 b.date_type, b.expiry_date::text AS expiry_date,
                 l.list_price_paise, l.current_price_paise, l.params,
@@ -500,6 +519,7 @@ export class ClaimsCoordinator {
            JOIN shops s ON s.id = b.shop_id
            JOIN products p ON p.id = b.product_id
           WHERE l.status = 'active'
+            AND s.status = 'active'
           ORDER BY l.created_at ASC, l.id ASC`,
       );
 
@@ -564,6 +584,13 @@ export class ClaimsCoordinator {
         for (const buyer of filteredBuyers) {
           const rules = normalizeBuyerRules(buyer.rules, buyer.daily_limit_paise);
           const spentToday = spentMap.get(buyer.id) ?? 0;
+          const exemptFromRailBMin = isInternalDemoPair({
+            buyerType: buyer.buyer_type,
+            buyerAccount: buyer.hedera_account,
+            shopType: listing.shop_type,
+            shopAccount: listing.shop_account,
+            ourAccounts: this.ourAccounts,
+          });
 
           const match = evaluateBuyerRuleForListing(
             {
@@ -571,6 +598,7 @@ export class ClaimsCoordinator {
               rules,
               buyerSpentTodayPaise: spentToday,
               buyerSpentDayIst: currentIstDay,
+              exemptFromRailBMin,
               listing: {
                 shopStatus: listing.shop_status as 'active' | 'pending' | 'suspended',
                 shopColdChainApproved: listing.cold_chain_approved,
@@ -999,6 +1027,8 @@ export class ClaimsCoordinator {
          JOIN shops s ON s.id = b.shop_id
          JOIN buyers byr ON byr.id = o.buyer_id
          LEFT JOIN escrow_accounts e ON e.order_id = o.id
+        WHERE s.status <> 'test_entry'
+          AND byr.status <> 'test_entry'
         ORDER BY o.created_at DESC
         LIMIT 50`,
     );
@@ -1078,11 +1108,13 @@ export class ClaimsCoordinator {
     const buyerRes = await this.readPool.query<{
       id: string;
       status: string;
+      buyer_type: string;
+      hedera_account: string | null;
       daily_limit_paise: number;
       rules: unknown;
       spent_today_paise: string;
     }>(
-      `SELECT byr.id, byr.status, byr.daily_limit_paise, byr.rules,
+      `SELECT byr.id, byr.status, byr.buyer_type, byr.hedera_account, byr.daily_limit_paise, byr.rules,
               COALESCE((
                 SELECT SUM(o.qty * o.price_paise)::text
                   FROM orders o
@@ -1103,6 +1135,7 @@ export class ClaimsCoordinator {
       listing_id: string;
       shop_name: string | null;
       shop_type: string;
+      shop_account: string | null;
       shop_status: string;
       cold_chain_approved: boolean;
       floor_policy: Record<string, unknown>;
@@ -1115,7 +1148,7 @@ export class ClaimsCoordinator {
       available_qty: string;
       params: { floorPaise: number; pickupDeadlineMs?: number };
     }>(
-      `SELECT l.id AS listing_id, s.name AS shop_name, s.shop_type, s.status AS shop_status,
+      `SELECT l.id AS listing_id, s.name AS shop_name, s.shop_type, s.hedera_account AS shop_account, s.status AS shop_status,
               s.cold_chain_approved, s.floor_policy, p.name AS product_name, p.category,
               b.date_type, b.expiry_date::text AS expiry_date,
               l.list_price_paise, l.current_price_paise, l.params,
@@ -1131,6 +1164,7 @@ export class ClaimsCoordinator {
          JOIN shops s ON s.id = b.shop_id
          JOIN products p ON p.id = b.product_id
         WHERE l.status = 'active'
+          AND s.status = 'active'
         ORDER BY l.created_at DESC`,
     );
 
@@ -1149,6 +1183,13 @@ export class ClaimsCoordinator {
         const margins = getShelfMargins(row.date_type, this.policyConfig);
         const pickupDeadlineMs =
           row.params.pickupDeadlineMs ?? expiryAtMs - margins.minHandoffWindowMs;
+        const exemptFromRailBMin = isInternalDemoPair({
+          buyerType: buyer.buyer_type,
+          buyerAccount: buyer.hedera_account,
+          shopType: row.shop_type,
+          shopAccount: row.shop_account,
+          ourAccounts: this.ourAccounts,
+        });
 
         const match = evaluateBuyerRuleForListing(
           {
@@ -1156,6 +1197,7 @@ export class ClaimsCoordinator {
             rules,
             buyerSpentTodayPaise: spentToday,
             buyerSpentDayIst: currentIstDay,
+            exemptFromRailBMin,
             listing: {
               shopStatus: row.shop_status as 'active' | 'pending' | 'suspended',
               shopColdChainApproved: row.cold_chain_approved,

@@ -512,7 +512,7 @@ describe('policy engine — property tests', () => {
     expect(matched.qty).toBe(5);
     expect(matched.lotValuePaise).toBe(110_000);
 
-    // Lot below RAIL_B_MIN_ORDER_PAISE (4 * 20,000 = 80,000 < 100,000) -> rejected
+    // Lot below RAIL_B_MIN_ORDER_PAISE (4 * 20,000 = 80,000 < 100,000) -> rejected for real buyers
     const belowMinLot = evaluateBuyerRuleForListing({
       buyerStatus: 'active',
       rules: baseRules,
@@ -520,6 +520,20 @@ describe('policy engine — property tests', () => {
       listing: baseListing({ expiryAtMs, pricePaise: 20_000, floorPaise: 10_000, availableQty: 4 }),
     });
     expect(belowMinLot.eligible).toBe(false);
+    expect(belowMinLot.reason).toContain('below RAIL_B_MIN_ORDER_PAISE');
+
+    // Internal demo order (shop & buyer both team_demo / OUR_ACCOUNTS) exempt from RAIL_B_MIN_ORDER_PAISE
+    const internalDemoSmallLot = evaluateBuyerRuleForListing({
+      buyerStatus: 'active',
+      rules: baseRules,
+      buyerSpentTodayPaise: 0,
+      exemptFromRailBMin: true,
+      listing: baseListing({ expiryAtMs, pricePaise: 20_000, floorPaise: 10_000, availableQty: 4 }),
+    });
+    expect(internalDemoSmallLot.eligible).toBe(true);
+    expect(internalDemoSmallLot.qty).toBe(4);
+    expect(internalDemoSmallLot.lotValuePaise).toBe(80_000);
+    expect(internalDemoSmallLot.reason).toContain('internal demo order: minimum not applied');
 
     // Exhausted daily budget -> rejected (same IST day), resets on next IST day
     const todayIst = getIstCalendarDay(NOW);
