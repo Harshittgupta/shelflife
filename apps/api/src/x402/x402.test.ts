@@ -20,6 +20,12 @@ import {
 import type { PaymentPayload } from '@x402/core/types';
 import { HBAR_ASSET_ID } from '@x402/hedera';
 import {
+  HEDERA_COIN_TYPE,
+  encodeEnsip31HederaPaymentPreferences,
+  hederaIdToLongZeroHex,
+  type EnsReadClient,
+} from '@shelflife/ens';
+import {
   HederaSigner,
   SHOPPER_SERVICE_ACCOUNT_ID,
   SHOPPER_SERVICE_MAX_TINYBARS,
@@ -42,6 +48,7 @@ import {
   runShopperDoubleChargeAudit,
   runX402SelfTest,
 } from '../index.js';
+import { payByEns } from './pay-by-ens.js';
 
 function resolveTestDatabaseUrl(): string | undefined {
   const fromEnv = process.env['TEST_DATABASE_URL']?.trim();
@@ -879,6 +886,91 @@ describe.skipIf(!TEST_DATABASE_URL)(
       );
       expect(idempConflict.status).toBe(409);
       expect(settleCount - beforeSettle).toBe(2);
+    });
+
+    it('payByEns refuses mismatched 402 pay-to before signing and pays matching arbitrary ENS name', async () => {
+      const prefHex = encodeEnsip31HederaPaymentPreferences(TESTNET_USDC_TOKEN_ID);
+      const paddedPref = prefHex.slice(2).padEnd(128, '0');
+      const encodedDataReturn =
+        `0x${'0'.repeat(62)}20${(36).toString(16).padStart(64, '0')}${paddedPref}` as `0x${string}`;
+
+      const mismatchedAccount = '0.0.888888';
+      const matchingAccount = marketAccountId;
+      const makeMockEnsClient = (hederaAcct: string): EnsReadClient => ({
+        chain: {
+          contracts: {
+            ensUniversalResolver: { address: '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe' },
+          },
+        },
+        getEnsAddress: ({ coinType }) => {
+          expect(coinType).toBe(HEDERA_COIN_TYPE);
+          return Promise.resolve(hederaIdToLongZeroHex(hederaAcct));
+        },
+        getEnsText: ({ key }) => {
+          if (key === 'agent-endpoint[x402]') {
+            return Promise.resolve(`${baseUrl}/quote`);
+          }
+          return Promise.resolve(null);
+        },
+        getEnsResolver: () => Promise.resolve('0x00000000000000000000000000000000000000cc'),
+        readContract: () =>
+          Promise.resolve([encodedDataReturn, '0x00000000000000000000000000000000000000cc']),
+      });
+
+      const buyerAcct = '0.0.990101';
+      const buyerKeyPair = PrivateKey.generateECDSA();
+      const signer = new HederaSigner({
+        accounts: {
+          buyer: { accountId: buyerAcct, privateKey: buyerKeyPair.toStringDer() },
+          market: {
+            accountId: marketAccountId,
+            privateKey: PrivateKey.generateECDSA().toStringDer(),
+          },
+        },
+        perTxMaxTinybars: 1_000_000_000n,
+        perTxMaxUsdcUnits: 50_000_000n,
+        maxFeeBps: 500,
+        escrowPaused: false,
+      });
+
+      const hederaClient = Client.forTestnet();
+      const settlesBefore = settleCount;
+      try {
+        // Mismatched coin-3030 vs 402 payTo -> MUST refuse before signing or settling
+        await expect(
+          payByEns({
+            ensName: 'fake-mismatch.eth',
+            ensClient: makeMockEnsClient(mismatchedAccount),
+            signer,
+            hederaClient,
+            ourAccounts: new Set([buyerAcct]),
+            preferredAsset: 'HBAR',
+            expiryDateYmd: '2026-12-10',
+          }),
+        ).rejects.toThrow(/Refusing to pay "fake-mismatch\.eth".*does not match ENS coin-3030/);
+        expect(settleCount).toBe(settlesBefore);
+
+        // Matching non-hardcoded ENS name -> pays once, marks internal OUR_ACCOUNTS
+        const paid = await payByEns({
+          ensName: 'verified-dynamic-agent.eth',
+          ensClient: makeMockEnsClient(matchingAccount),
+          signer,
+          hederaClient,
+          ourAccounts: new Set([buyerAcct]),
+          preferredAsset: 'HBAR',
+          expiryDateYmd: '2026-12-10',
+        });
+        expect(paid.ensName).toBe('verified-dynamic-agent.eth');
+        expect(paid.discovery.hederaAccountId).toBe(matchingAccount);
+        expect(paid.discovery.verification.verified).toBe(true);
+        expect(paid.statusCode).toBe(200);
+        expect(paid.isInternalAccount).toBe(true);
+        expect(paid.transactionId).toBeTruthy();
+        expect(paid.hashScanUrl).toContain('https://hashscan.io/testnet/transaction/');
+        expect(settleCount).toBe(settlesBefore + 1);
+      } finally {
+        hederaClient.close();
+      }
     });
   },
 );

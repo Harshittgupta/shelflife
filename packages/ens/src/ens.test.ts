@@ -8,12 +8,14 @@ import {
   buildMarketLedgerTextDiff,
   createEnsUpdaterLoop,
   decodeEnsip31Entries,
+  discoverAndVerifyAgentByEns,
   encodeEnsip31HederaPaymentPreferences,
   hederaHexToAccountId,
   hederaIdToLongZeroHex,
   parseEnsConfig,
   resolveConfiguredEnsAgents,
   updateMarketAgentEnsFromLedger,
+  verifyEns402Accepts,
   type EnsConfig,
   type EnsReadClient,
   type PublicLedgerSnapshotInput,
@@ -260,5 +262,129 @@ describe('packages/ens codecs, specs, PII checks, and updater (§4.9)', () => {
     );
     expect(result.agents[0]?.paymentPreferences[0]?.hederaId).toBe('0.0.429274');
     expect(result.agents[0]?.paymentPreferences[1]?.hederaId).toBe('0.0.0');
+  });
+
+  it('discovers any ENS name without hardcoding and rejects mismatched 402 pay-to or asset', async () => {
+    const customAccount = '0.0.555123';
+    const customHex = hederaIdToLongZeroHex(customAccount);
+    const prefHex = encodeEnsip31HederaPaymentPreferences('0.0.429274');
+    const paddedPref = prefHex.slice(2).padEnd(128, '0');
+    const encodedDataReturn =
+      `0x${'0'.repeat(62)}20${(36).toString(16).padStart(64, '0')}${paddedPref}` as `0x${string}`;
+
+    const mockClient: EnsReadClient = {
+      chain: {
+        contracts: {
+          ensUniversalResolver: { address: '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe' },
+        },
+      },
+      getEnsAddress: ({ name, coinType }) => {
+        expect(coinType).toBe(HEDERA_COIN_TYPE);
+        return Promise.resolve(name === 'partner-alpha.eth' ? customHex : null);
+      },
+      getEnsText: ({ name, key }) => {
+        if (name === 'partner-alpha.eth' && key === 'agent-endpoint[x402]') {
+          return Promise.resolve('https://partner-alpha.example.test/api/x402');
+        }
+        return Promise.resolve(null);
+      },
+      getEnsResolver: () => Promise.resolve('0x00000000000000000000000000000000000000aa'),
+      readContract: () =>
+        Promise.resolve([encodedDataReturn, '0x00000000000000000000000000000000000000aa']),
+    };
+
+    const okFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({}), {
+        status: 402,
+        headers: {
+          'PAYMENT-REQUIRED': Buffer.from(
+            JSON.stringify({
+              accepts: [
+                {
+                  scheme: 'exact',
+                  network: 'hedera:testnet',
+                  asset: '0.0.429274',
+                  amount: '50000',
+                  payTo: customAccount,
+                },
+                {
+                  scheme: 'exact',
+                  network: 'hedera:testnet',
+                  asset: '0.0.0',
+                  amount: '100000000',
+                  payTo: customAccount,
+                },
+              ],
+            }),
+          ).toString('base64'),
+        },
+      }),
+    ) as unknown as typeof fetch;
+
+    const okResult = await discoverAndVerifyAgentByEns({
+      client: mockClient,
+      ensName: 'partner-alpha.eth',
+      fetchImpl: okFetch,
+    });
+    expect(okResult.hederaAccountId).toBe(customAccount);
+    expect(okResult.endpoint).toBe('https://partner-alpha.example.test/api/x402');
+    expect(okResult.verification.verified).toBe(true);
+    expect(okResult.verification.payToMatchesEns).toBe(true);
+    expect(okResult.verification.badgeText).toBe('verified: 402 pay-to matches ENS');
+
+    // Mismatched 402 payTo (hijacked account) is refused
+    const mismatchFetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          accepts: [
+            {
+              scheme: 'exact',
+              network: 'hedera:testnet',
+              asset: '0.0.0',
+              amount: '100000000',
+              payTo: '0.0.999999',
+            },
+          ],
+        }),
+        { status: 402 },
+      ),
+    ) as unknown as typeof fetch;
+
+    const mismatchResult = await discoverAndVerifyAgentByEns({
+      client: mockClient,
+      ensName: 'partner-alpha.eth',
+      fetchImpl: mismatchFetch,
+    });
+    expect(mismatchResult.verification.verified).toBe(false);
+    expect(mismatchResult.verification.payToMatchesEns).toBe(false);
+    expect(mismatchResult.verification.reasons[0]).toContain('0.0.999999');
+    expect(mismatchResult.verification.reasons[0]).toContain(customAccount);
+
+    // Unsupported asset not present in ENSIP-31 preferences is also refused
+    const badAsset = verifyEns402Accepts({
+      ensAgent: {
+        role: 'discovered',
+        ensName: 'partner-alpha.eth',
+        ensAppUrl: 'https://sepolia.app.ens.domains/partner-alpha.eth',
+        resolverAddress: null,
+        hederaAddressHex: customHex,
+        hederaAccountId: customAccount,
+        texts: { 'agent-endpoint[x402]': 'https://partner-alpha.example.test/api/x402' },
+        paymentPreferencesHex: prefHex,
+        paymentPreferences: decodeEnsip31Entries(prefHex),
+      },
+      accepts: [
+        {
+          scheme: 'exact',
+          network: 'hedera:testnet',
+          asset: '0.0.777777',
+          amount: '1000',
+          payTo: customAccount,
+        },
+      ],
+      httpStatus: 402,
+    });
+    expect(badAsset.verified).toBe(false);
+    expect(badAsset.assetMatchesEns).toBe(false);
   });
 });

@@ -251,6 +251,51 @@ export interface AdminBuyersResponse {
   teamDemoCount: number;
 }
 
+export interface EnsResolveVerificationCheckView {
+  scheme: string | null;
+  network: string;
+  asset: string;
+  normalizedHederaAsset: string;
+  amount: string;
+  payTo: string;
+  payToMatches: boolean;
+  assetInPreferences: boolean;
+  verified: boolean;
+}
+
+export interface EnsResolveResponse {
+  configured: boolean;
+  network: string;
+  ensName: string;
+  ensAppUrl: string;
+  resolverAddress: string | null;
+  hederaAccountId: string | null;
+  hederaAddressHex: string | null;
+  endpoint: string | null;
+  probeUrl: string | null;
+  paymentPreferences: EnsPaymentPreferenceView[];
+  probe: {
+    ok: boolean;
+    httpStatus: number | null;
+    accepts: QuotePaymentRequirementView[];
+    error: string | null;
+  };
+  verification: {
+    verified: boolean;
+    payToMatchesEns: boolean;
+    assetMatchesEns: boolean;
+    badgeText: string;
+    reasons: string[];
+    checks: EnsResolveVerificationCheckView[];
+  };
+}
+
+export type EnsLookupViewState =
+  | { status: 'idle'; query: string }
+  | { status: 'loading'; query: string }
+  | { status: 'error'; query: string; message: string }
+  | { status: 'ready'; query: string; data: EnsResolveResponse };
+
 export interface AdminShopsResponse {
   shops: AdminShopView[];
   pilotCount: number;
@@ -266,6 +311,7 @@ export interface DashboardViewState {
     | { status: 'loading' }
     | { status: 'error'; message: string }
     | { status: 'ready'; data: AgentsResponse };
+  ensLookup?: EnsLookupViewState | undefined;
   listingsState?:
     | { status: 'loading' }
     | { status: 'error'; message: string }
@@ -625,6 +671,114 @@ const res = await paidFetch('${probe.probeUrl}');`;
   </section>`;
 }
 
+function renderEnsLookupSection(
+  lookupState: DashboardViewState['ensLookup'],
+  agentsState: DashboardViewState['agentsState'],
+): string {
+  const lookup = lookupState ?? { status: 'idle' as const, query: '' };
+  const quickNames =
+    agentsState.status === 'ready' ? agentsState.data.agents.map((a) => a.ensName) : [];
+
+  const renderResult = (): string => {
+    if (lookup.status === 'idle') {
+      return '';
+    }
+    if (lookup.status === 'loading') {
+      return `<p class="status" style="margin-top:10px;">Resolving <code>${escHtml(lookup.query)}</code> live on Sepolia ENSv2 and verifying 402 pay-to...</p>`;
+    }
+    if (lookup.status === 'error') {
+      return `<p class="status error" style="margin-top:10px;">${escHtml(lookup.message)}</p>`;
+    }
+
+    const { data } = lookup;
+    const bannerStyle = data.verification.verified
+      ? 'background:#e8f5e9; border:1px solid #198754; color:#0f5132; padding:8px 12px; border-radius:6px; font-weight:700; margin-top:10px;'
+      : 'background:#fde8e8; border:1px solid #c53030; color:#842029; padding:8px 12px; border-radius:6px; font-weight:700; margin-top:10px;';
+    const bannerText = data.verification.verified
+      ? 'verified: 402 pay-to matches ENS'
+      : `refused (${data.verification.reasons.join('; ') || 'verification failed'})`;
+
+    const ensPrefs =
+      data.paymentPreferences.length > 0
+        ? data.paymentPreferences
+            .map(
+              (p) =>
+                `${p.hederaId ?? p.addressHex ?? 'unknown'} (chain ${String(p.chainId ?? '?')})`,
+            )
+            .join(', ')
+        : '—';
+
+    const probePayTos =
+      data.probe.accepts.length > 0
+        ? Array.from(new Set(data.probe.accepts.map((a) => a.payTo)))
+            .map((acct) => {
+              const url = `https://hashscan.io/testnet/account/${acct}`;
+              return `<a href="${escHtml(url)}" target="_blank" rel="noopener noreferrer">${escHtml(acct)}</a>`;
+            })
+            .join(', ')
+        : '—';
+
+    const offeredAssets =
+      data.probe.accepts.length > 0
+        ? data.probe.accepts
+            .map((a) => {
+              const isHbar = a.asset === '0.0.0' || a.asset.toUpperCase() === 'HBAR';
+              const human = isHbar
+                ? `${formatFixedUnits(a.amount, 8)} HBAR`
+                : `${formatFixedUnits(a.amount, 6)} USDC`;
+              return `${a.asset} (${human} on ${a.network})`;
+            })
+            .join(' · ')
+        : '—';
+
+    return `<div style="margin-top:12px;">
+      <div class="ens-verify-banner" style="${bannerStyle}">${escHtml(bannerText)}</div>
+      <div class="stat" style="margin-top:10px;">
+        <div class="stat-sub">ENS Name: <a href="${escHtml(data.ensAppUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escHtml(data.ensName)}</strong></a></div>
+        <div class="stat-sub">Endpoint (ENSIP-26): <code>${escHtml(data.endpoint ?? 'none')}</code></div>
+        <div class="stat-sub">Pay-to (ENS coin 3030): ${
+          data.hederaAccountId
+            ? `<a href="https://hashscan.io/testnet/account/${escHtml(data.hederaAccountId)}" target="_blank" rel="noopener noreferrer"><code>${escHtml(data.hederaAccountId)}</code></a>`
+            : 'Unresolved'
+        } · 402 Pay-to: ${probePayTos}</div>
+        <div class="stat-sub">ENSIP-31 Payment Prefs: <code>${escHtml(ensPrefs)}</code></div>
+        <div class="stat-sub">Live 402 Assets: ${escHtml(offeredAssets)}</div>
+      </div>
+    </div>`;
+  };
+
+  return `<section class="card" aria-label="Find agent by ENS name">
+    <h2>Find this agent by name</h2>
+    <p class="stat-sub">Resolve any Sepolia ENSv2 agent live (endpoint, coin-3030 pay-to, ENSIP-31 assets) and verify HTTP 402 pay-to match. Read-only; no payment from the browser.</p>
+    <form id="ens-lookup-form" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px;">
+      <input
+        id="ens-lookup-input"
+        type="text"
+        value="${escHtml(lookup.query)}"
+        placeholder="Enter agent ENS name (e.g. market.shelflife-agents.eth)"
+        style="flex:1; min-width:220px; padding:8px 10px; border:1px solid #ced4da; border-radius:6px;"
+        ${lookup.status === 'loading' ? 'disabled' : ''}
+      />
+      <button id="ens-lookup-btn" type="submit" ${lookup.status === 'loading' ? 'disabled' : ''}>
+        ${lookup.status === 'loading' ? 'Resolving...' : 'Find & Verify'}
+      </button>
+    </form>
+    ${
+      quickNames.length > 0
+        ? `<div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+            ${quickNames
+              .map(
+                (n) =>
+                  `<button type="button" class="ens-quick-btn link-pill" data-ens-name="${escHtml(n)}">${escHtml(n)}</button>`,
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
+    ${renderResult()}
+  </section>`;
+}
+
 function renderAgentIdentitiesSection(state: DashboardViewState['agentsState']): string {
   if (state.status !== 'ready' || state.data.agents.length === 0) {
     return '';
@@ -871,6 +1025,7 @@ export function renderDashboardHtml(state: DashboardViewState): string {
     ${renderBooksSection(state.ledgerState)}
     ${renderDecisionsSection(state.ledgerState)}
     ${renderPaidApiSection(state.quoteProbe)}
+    ${renderEnsLookupSection(state.ensLookup, state.agentsState)}
     ${renderAgentIdentitiesSection(state.agentsState)}
 
     <section class="card" aria-label="Links">

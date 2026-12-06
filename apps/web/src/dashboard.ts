@@ -7,6 +7,7 @@ import {
   type AgentsResponse,
   type ClaimsResponse,
   type DashboardViewState,
+  type EnsResolveResponse,
   type ListingsResponse,
   type QuotePaymentRequirementView,
 } from './dashboard-render.js';
@@ -66,6 +67,7 @@ function initDashboard(): void {
     agentsState: { status: 'loading' },
     listingsState: { status: 'loading' },
     claimsState: { status: 'loading' },
+    ensLookup: { status: 'idle', query: '' },
     quoteProbe: { status: 'loading', probeUrl: fullQuoteUrl, accepts: [] },
     hasAdminToken: readStoredAdminToken() !== null,
     adminBusy: false,
@@ -75,6 +77,35 @@ function initDashboard(): void {
   const render = (): void => {
     state.hasAdminToken = readStoredAdminToken() !== null;
     root.innerHTML = renderDashboardHtml(state);
+    const ensForm = root.querySelector<HTMLFormElement>('#ens-lookup-form');
+    const ensInput = root.querySelector<HTMLInputElement>('#ens-lookup-input');
+    if (ensInput) {
+      ensInput.addEventListener('input', () => {
+        const q = ensInput.value;
+        if (state.ensLookup) {
+          state.ensLookup = { ...state.ensLookup, query: q };
+        } else {
+          state.ensLookup = { status: 'idle', query: q };
+        }
+      });
+    }
+    if (ensForm) {
+      ensForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const name = (ensInput?.value ?? state.ensLookup?.query ?? '').trim();
+        if (name) {
+          void resolveAgentLookup(name);
+        }
+      });
+    }
+    root.querySelectorAll<HTMLButtonElement>('.ens-quick-btn').forEach((quickBtn) => {
+      quickBtn.addEventListener('click', () => {
+        const ensName = quickBtn.getAttribute('data-ens-name') ?? '';
+        if (ensName) {
+          void resolveAgentLookup(ensName);
+        }
+      });
+    });
     const btn = root.querySelector<HTMLButtonElement>('#admin-run-cycle-btn');
     if (btn) {
       btn.addEventListener('click', () => {
@@ -222,6 +253,35 @@ function initDashboard(): void {
       state.adminBuyersState = undefined;
     }
 
+    render();
+  }
+
+  async function resolveAgentLookup(rawName: string): Promise<void> {
+    const query = rawName.trim().toLowerCase();
+    if (!query) return;
+    state.ensLookup = { status: 'loading', query };
+    render();
+    try {
+      const res = await fetch(apiUrl(`/agents/resolve?name=${encodeURIComponent(query)}`), {
+        cache: 'no-store',
+      });
+      const body = (await res.json().catch(() => ({}))) as EnsResolveResponse & { error?: string };
+      if (!res.ok) {
+        state.ensLookup = {
+          status: 'error',
+          query,
+          message: body.error ?? `Lookup failed (HTTP ${String(res.status)})`,
+        };
+      } else {
+        state.ensLookup = { status: 'ready', query, data: body };
+      }
+    } catch (err: unknown) {
+      state.ensLookup = {
+        status: 'error',
+        query,
+        message: err instanceof Error ? err.message : 'ENS lookup request failed',
+      };
+    }
     render();
   }
 

@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
-import type { ResolvedEnsAgentsResult } from '@shelflife/ens';
+import type { EnsX402DiscoveryResult, ResolvedEnsAgentsResult } from '@shelflife/ens';
 import { MirrorNodeClient } from '@shelflife/hedera';
 import type { Pool } from 'pg';
 import {
@@ -55,6 +55,7 @@ export interface AppServerOptions {
   x402?: X402Service | undefined;
   getAgentLedger?: (() => Promise<Record<string, unknown>>) | undefined;
   getAgents?: (() => Promise<ResolvedEnsAgentsResult>) | undefined;
+  resolveAgentByName?: ((ensName: string) => Promise<EnsX402DiscoveryResult>) | undefined;
   adminToken?: string | undefined;
   runMarketCycle?: (() => Promise<Record<string, unknown>>) | undefined;
   claimsCoordinator?: ClaimsCoordinator | undefined;
@@ -343,6 +344,25 @@ export function createAppServer(options: AppServerOptions): Server {
             ? await options.getAgents()
             : { configured: false, network: 'sepolia', parentName: null, agents: [] };
           sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/agents/resolve') {
+          const ensName = url.searchParams.get('name')?.trim().toLowerCase() ?? '';
+          if (!ensName || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(ensName)) {
+            sendJson(res, 400, {
+              error: 'Valid ENS name query parameter (?name=...) is required',
+            });
+            return;
+          }
+          if (!options.resolveAgentByName) {
+            sendJson(res, 503, {
+              error: 'ENS resolver is not configured (requires SEPOLIA_RPC_URL)',
+            });
+            return;
+          }
+          const resolved = await options.resolveAgentByName(ensName);
+          sendJson(res, 200, resolved, { 'Cache-Control': 'no-store' });
           return;
         }
 

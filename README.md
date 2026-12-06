@@ -41,6 +41,14 @@ Another team's x402 shopper service tested ShelfLife's live `/quote` endpoint an
 | Shop subnames (ENSv2, Sepolia) | packages/ens/ | TODO ENS app links |
 | Text records updated from live sales, citing HCS sequence numbers | packages/ens/ | TODO |
 
+### How ENS is used
+
+ENSv2 on Sepolia is ShelfLife's live discovery, verification, and payment-routing directory—not a cosmetic label:
+
+1. **Discovery (`ENSIP-26` + coin `3030`):** Calling `pnpm x402:pay-by-ens <ens-name>` (or typing a name in the dashboard **"Find this agent by name"** box via `GET /agents/resolve?name=...`) resolves only from Sepolia ENSv2 records: `agent-endpoint[x402]` for the HTTP URL and SLIP-0044 coin type `3030` for the receiving Hedera `0.0.<id>` account.
+2. **Payment preferences (`ENSIP-31` / `ERC-7930`):** The resolver's `payment-preference` data record declares accepted Hedera testnet assets and order (`USDC 0.0.429274` and native `HBAR` on `eip155:296`).
+3. **Verification before signing:** Before paying, the client probes the resolved endpoint, verifies every HTTP `402` `payTo` equals the ENS coin-`3030` Hedera account, and confirms the offered asset is present in ENSIP-31 `payment-preference`. Any mismatch refuses payment before signing (`calls from OUR_ACCOUNTS` stay tagged `internal`).
+
 ## Payments in India
 
 Households pay the shop directly by UPI. ShelfLife never holds INR and records each

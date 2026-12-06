@@ -466,5 +466,61 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
     expect(withClaimsAndDemoOrders).toContain('Internal Demo Orders (1 OUR_ACCOUNTS orders)');
     expect(withClaimsAndDemoOrders).toContain('Pending Buyers (1)');
     expect(withClaimsAndDemoOrders).toContain('data-approve-buyer-id="buyer-pending-1"');
+
+    const withVerifiedLookup = renderDashboardHtml({
+      ...withClaimsAndDemoOrdersStateFixture(),
+      ensLookup: {
+        status: 'ready',
+        query: 'market.fixture-agents.eth',
+        data: {
+          configured: true,
+          network: 'sepolia',
+          ensName: 'market.fixture-agents.eth',
+          ensAppUrl: 'https://sepolia.app.ens.domains/market.fixture-agents.eth',
+          resolverAddress: '0x0000000000000000000000000000000000000001',
+          hederaAccountId: '0.0.991100',
+          hederaAddressHex: '0x00000000000000000000000000000000000f1f4c',
+          endpoint: 'https://example.test/quote',
+          probeUrl: 'https://example.test/quote',
+          paymentPreferences: [{ version: 1, chainId: 296, addressHex: null, hederaId: '0.0.0' }],
+          probe: {
+            ok: true,
+            httpStatus: 402,
+            accepts: [
+              {
+                scheme: 'exact',
+                network: 'hedera:testnet',
+                amount: '100000000',
+                asset: '0.0.0',
+                payTo: '0.0.991100',
+              },
+            ],
+            error: null,
+          },
+          verification: {
+            verified: true,
+            payToMatchesEns: true,
+            assetMatchesEns: true,
+            badgeText: 'verified: 402 pay-to matches ENS',
+            reasons: [],
+            checks: [],
+          },
+        },
+      },
+    });
+    expect(withVerifiedLookup).toContain('Find this agent by name');
+    expect(withVerifiedLookup).toContain('verified: 402 pay-to matches ENS');
+    expect(withVerifiedLookup).toContain('https://example.test/quote');
   });
 });
+
+function withClaimsAndDemoOrdersStateFixture(): DashboardViewState {
+  return {
+    ledgerState: { status: 'loading' },
+    agentsState: { status: 'loading' },
+    quoteProbe: { status: 'loading', probeUrl: 'https://example.test/quote', accepts: [] },
+    hasAdminToken: false,
+    adminBusy: false,
+    adminStatusMessage: '',
+  };
+}

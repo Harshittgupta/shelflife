@@ -248,6 +248,10 @@ export class HederaSigner {
     }
   }
 
+  allowsDestination(destinationId: string): boolean {
+    return this.allowedDestinations.has(destinationId.trim());
+  }
+
   getUsdcTokenId(): string {
     return this.usdcTokenId;
   }

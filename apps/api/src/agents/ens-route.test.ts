@@ -162,4 +162,53 @@ describe('GET /agents, POST /admin/agent/run-cycle, and / + /shop static routes'
     expect(shopRes.status).toBe(200);
     expect(await shopRes.text()).toBe('<html>shop-pwa</html>');
   });
+
+  it('validates and serves GET /agents/resolve?name=... for ENS-driven live verification', async () => {
+    const resolveSpy = vi.fn().mockResolvedValue({
+      configured: true,
+      network: 'sepolia',
+      ensName: 'custom-vendor.eth',
+      ensAppUrl: 'https://sepolia.app.ens.domains/custom-vendor.eth',
+      resolverAddress: '0x00000000000000000000000000000000000000bb',
+      hederaAccountId: '0.0.654321',
+      hederaAddressHex: '0x000000000000000000000000000000000009fbee',
+      endpoint: 'https://custom-vendor.example.test/quote',
+      probeUrl: 'https://custom-vendor.example.test/quote',
+      texts: {},
+      paymentPreferencesHex: '0x0001000002012800',
+      paymentPreferences: [],
+      probe: { ok: true, httpStatus: 402, accepts: [], error: null },
+      verification: {
+        verified: true,
+        payToMatchesEns: true,
+        assetMatchesEns: true,
+        badgeText: 'verified: 402 pay-to matches ENS',
+        reasons: [],
+        checks: [],
+      },
+    });
+
+    const baseUrl = await listenServer(
+      createAppServer({
+        writePool: unusedPool,
+        readPool: unusedPool,
+        resolveAgentByName: resolveSpy,
+      }),
+    );
+
+    const badReq = await fetch(`${baseUrl}/agents/resolve?name=invalid`);
+    expect(badReq.status).toBe(400);
+    expect(resolveSpy).not.toHaveBeenCalled();
+
+    const goodReq = await fetch(`${baseUrl}/agents/resolve?name=Custom-Vendor.eth`);
+    expect(goodReq.status).toBe(200);
+    expect(resolveSpy).toHaveBeenCalledWith('custom-vendor.eth');
+    const body = (await goodReq.json()) as {
+      hederaAccountId: string;
+      verification: { verified: boolean; badgeText: string };
+    };
+    expect(body.hederaAccountId).toBe('0.0.654321');
+    expect(body.verification.verified).toBe(true);
+    expect(body.verification.badgeText).toBe('verified: 402 pay-to matches ENS');
+  });
 });

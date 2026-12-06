@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { AccountId, Client } from '@hiero-ledger/sdk';
 import {
   createEnsUpdaterLoop,
+  createSepoliaEnsPublicClient,
+  discoverAndVerifyAgentByEns,
   parseEnsConfig,
   resolveConfiguredEnsAgents,
   type PublicLedgerSnapshotInput,
@@ -176,6 +178,13 @@ async function start(): Promise<void> {
 
   const ensConfig = parseEnsConfig(process.env);
   const getAgents = () => resolveConfiguredEnsAgents(ensConfig);
+  const resolveAgentByName = ensConfig.rpcUrl
+    ? (ensName: string) =>
+        discoverAndVerifyAgentByEns({
+          client: createSepoliaEnsPublicClient(ensConfig.rpcUrl),
+          ensName,
+        })
+    : undefined;
   const ensLoop = getAgentLedger
     ? createEnsUpdaterLoop({
         config: ensConfig,
@@ -231,6 +240,7 @@ async function start(): Promise<void> {
     x402,
     getAgentLedger,
     getAgents,
+    resolveAgentByName,
     adminToken,
     runMarketCycle,
     claimsCoordinator,
