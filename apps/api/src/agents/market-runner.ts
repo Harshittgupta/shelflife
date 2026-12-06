@@ -372,6 +372,12 @@ export async function readPublicAgentLedger(params: {
       trailing7dRevenueByAsset: serializeBigIntRecord(snapshot.trailingRevenueByAsset),
       trailing7dCostsByAsset: serializeBigIntRecord(snapshot.trailingCostsByAsset),
     },
+    internalDemoOrders: {
+      orderCount: snapshot.internalDemoOrders.orderCount,
+      feesByAsset: serializeBigIntRecord(snapshot.internalDemoOrders.feesByAsset),
+      costsByAsset: serializeBigIntRecord(snapshot.internalDemoOrders.costsByAsset),
+      netByAsset: serializeBigIntRecord(snapshot.internalDemoOrders.netByAsset),
+    },
     demoPeriod: {
       demoPeriodStart: snapshot.demoPeriod.demoPeriodStart,
       paidCallsCount: snapshot.demoPeriod.paidCallsCount,
@@ -382,6 +388,7 @@ export async function readPublicAgentLedger(params: {
     capital: {
       capitalTinybars: snapshot.capital.capitalTinybars.toString(),
       internalSelfTestTinybars: snapshot.capital.internalSelfTestTinybars.toString(),
+      internalDemoFeesTinybars: snapshot.capital.internalDemoFeesTinybars.toString(),
       escrowReturnsTinybars: snapshot.capital.escrowReturnsTinybars.toString(),
       postDemoTopUpTinybars: snapshot.capital.postDemoTopUpTinybars.toString(),
       postDemoTopUpsDetected: snapshot.capital.postDemoTopUpsDetected,
@@ -401,6 +408,7 @@ export async function readPublicAgentLedger(params: {
       startingBalanceTinybars: snapshot.reconciliation.startingBalanceTinybars.toString(),
       capitalTinybars: snapshot.reconciliation.capitalTinybars.toString(),
       internalSelfTestTinybars: snapshot.reconciliation.internalSelfTestTinybars.toString(),
+      internalDemoFeesTinybars: snapshot.reconciliation.internalDemoFeesTinybars.toString(),
       escrowReturnsTinybars: snapshot.reconciliation.escrowReturnsTinybars.toString(),
       outsideRevenueTinybars: snapshot.reconciliation.outsideRevenueTinybars.toString(),
       costsTinybars: snapshot.reconciliation.costsTinybars.toString(),
@@ -439,6 +447,7 @@ export type MarketLoopTickResult = Awaited<ReturnType<MarketAgentController['run
 
 export interface InProcessMarketLoopHandle {
   runTickOnce: () => Promise<MarketLoopTickResult>;
+  flushOutbox: () => Promise<void>;
   start: () => void;
   stop: () => void;
 }
@@ -456,6 +465,7 @@ export function createInProcessMarketLoop(params: {
   baseQuotePriceTinybars: bigint;
   env?: Record<string, string | undefined> | undefined;
   intervalMs?: number | undefined;
+  onAfterCycle?: (() => Promise<unknown>) | undefined;
 }): InProcessMarketLoopHandle {
   const env = params.env ?? process.env;
   const network: 'testnet' | 'mainnet' =
@@ -562,6 +572,9 @@ export function createInProcessMarketLoop(params: {
         await outboxRelay.runOnce();
       }
       const cycleResult = await controller.runCycle();
+      if (params.onAfterCycle) {
+        await params.onAfterCycle();
+      }
       if (outboxRelay) {
         await outboxRelay.runOnce();
       }
@@ -575,8 +588,15 @@ export function createInProcessMarketLoop(params: {
     }
   };
 
+  const flushOutbox = async (): Promise<void> => {
+    if (outboxRelay) {
+      await outboxRelay.runOnce();
+    }
+  };
+
   return {
     runTickOnce,
+    flushOutbox,
     start: () => {
       if (timer !== null) return;
       void runTickOnce();

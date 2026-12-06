@@ -228,6 +228,9 @@ importers:
       '@shelflife/ens':
         specifier: workspace:*
         version: link:../../packages/ens
+      '@shelflife/escrow':
+        specifier: workspace:*
+        version: link:../../packages/escrow
       '@shelflife/hedera':
         specifier: workspace:*
         version: link:../../packages/hedera

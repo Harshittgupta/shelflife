@@ -1,3 +1,5 @@
+import { parseInrPerUsdMicros } from './signer.js';
+
 export const DEFAULT_TESTNET_MIRROR_NODE_URL = 'https://testnet.mirrornode.hedera.com';
 
 export const TINYBARS_PER_HBAR = 100_000_000n;
@@ -176,6 +178,34 @@ export function usdCentsToTinybars(usdCents: number, rate: MirrorExchangeRate): 
     throw new Error('Invalid USD cents or Mirror Node exchange rate');
   }
   return BigInt(Math.round((usdCents * Number(TINYBARS_PER_HBAR) * hbarEq) / centEq));
+}
+
+/**
+ * Convert an integer INR order total in paise to Hedera tinybars using the order's `INR_PER_USD`
+ * and live Mirror Node `/api/v1/network/exchangerate` (`cent_equivalent / hbar_equivalent`, pure BigInt).
+ */
+export function paiseToTinybars(
+  orderTotalPaise: number,
+  inrPerUsd: string | number,
+  rate: MirrorExchangeRate,
+): bigint {
+  if (!Number.isSafeInteger(orderTotalPaise) || orderTotalPaise <= 0) {
+    throw new Error(`Invalid orderTotalPaise "${String(orderTotalPaise)}"`);
+  }
+  const { cent_equivalent: centEq, hbar_equivalent: hbarEq } = rate.current_rate;
+  if (
+    !Number.isSafeInteger(centEq) ||
+    centEq <= 0 ||
+    !Number.isSafeInteger(hbarEq) ||
+    hbarEq <= 0
+  ) {
+    throw new Error('Invalid Mirror Node exchange rate');
+  }
+  const inrPerUsdMicros = parseInrPerUsdMicros(inrPerUsd);
+  const numerator = BigInt(orderTotalPaise) * 1_000_000n * TINYBARS_PER_HBAR * BigInt(hbarEq);
+  const denominator = inrPerUsdMicros * BigInt(centEq);
+  const rounded = (numerator + denominator / 2n) / denominator;
+  return rounded > 0n ? rounded : 1n;
 }
 
 function decodeBase64Utf8(b64: string): string {

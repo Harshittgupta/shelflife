@@ -139,6 +139,8 @@ export interface SignerConfig {
   extraAllowedDestinations?: readonly string[] | undefined;
   /** Per-destination HBAR-only caps (in tinybars); destinations listed here reject non-HBAR transfers. */
   destinationHbarCaps?: Record<string, bigint> | undefined;
+  /** Optional per-role HBAR spend ceilings (tinybars) overriding `perTxMaxTinybars` for transfers by that role. */
+  rolePerTxMaxTinybars?: Partial<Record<SignerRole, bigint>> | undefined;
   perTxMaxTinybars: bigint;
   perTxMaxUsdcUnits: bigint;
   perOrderMaxPaise?: number | undefined;
@@ -165,6 +167,7 @@ export class HederaSigner {
   private readonly accountIds = new Map<Exclude<SignerRole, 'hcs_submit'>, string>();
   private readonly allowedDestinations = new Set<string>();
   private readonly destinationHbarCaps = new Map<string, bigint>();
+  private readonly rolePerTxMaxTinybars = new Map<SignerRole, bigint>();
   private readonly usdcTokenId: string;
   private readonly allowedTokenIds = new Set<string>();
   private readonly disputedOrders = new Set<string>();
@@ -191,6 +194,9 @@ export class HederaSigner {
     this.perOrderMaxPaise = config.perOrderMaxPaise;
     this.perOrderMaxTinybars = config.perOrderMaxTinybars ?? config.perTxMaxTinybars;
     this.perOrderMaxUsdcUnits = config.perOrderMaxUsdcUnits ?? config.perTxMaxUsdcUnits;
+    for (const [roleKey, cap] of Object.entries(config.rolePerTxMaxTinybars ?? {})) {
+      this.rolePerTxMaxTinybars.set(roleKey as SignerRole, cap);
+    }
     this.maxFeeBps = config.maxFeeBps;
     this.escrowPaused = config.escrowPaused;
     this.onAuditLog = config.onAuditLog;
@@ -500,9 +506,15 @@ export class HederaSigner {
         }
       }
       if (req.asset === 'HBAR' || req.asset === undefined) {
-        if (amount > this.perTxMaxTinybars) {
+        const roleCap =
+          req.txType !== 'escrow_create' ? this.rolePerTxMaxTinybars.get(req.role) : undefined;
+        const effectiveTxMax =
+          roleCap !== undefined && roleCap < this.perTxMaxTinybars
+            ? roleCap
+            : this.perTxMaxTinybars;
+        if (amount > effectiveTxMax) {
           reject(
-            `HBAR amount ${amount.toString()} tinybars exceeds PER_TX_MAX_TINYBARS (${this.perTxMaxTinybars.toString()})`,
+            `HBAR amount ${amount.toString()} tinybars exceeds PER_TX_MAX_TINYBARS (${effectiveTxMax.toString()}) for role "${req.role}"`,
           );
         }
         if (amount > this.perOrderMaxTinybars) {
@@ -615,6 +627,9 @@ export function createHederaSignerFromEnv(
       [shopperPayTo]: SHOPPER_SERVICE_MAX_TINYBARS,
     },
     perTxMaxTinybars: BigInt(env['PER_TX_MAX_TINYBARS']?.trim() || '1000000000'),
+    rolePerTxMaxTinybars: {
+      market: BigInt(env['MARKET_PER_TX_MAX_TINYBARS']?.trim() || '200000000'),
+    },
     perTxMaxUsdcUnits: BigInt(env['PER_TX_MAX_USDC_UNITS']?.trim() || '50000000'),
     perOrderMaxPaise,
     perOrderMaxTinybars: env['PER_ORDER_MAX_TINYBARS']?.trim()

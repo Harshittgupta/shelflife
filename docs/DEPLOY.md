@@ -62,7 +62,8 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 | `FEE_MIN_INTERVAL_MINUTES` | Yes | Minimum interval between fee changes |
 | `PER_ORDER_MAX_PAISE` | Yes | Per-order spend ceiling in paise |
 | `RAIL_B_MIN_ORDER_PAISE` | Yes | Minimum Rail B escrow order size in paise |
-| `PER_TX_MAX_TINYBARS` | Yes | `HederaSigner` HBAR per-transaction ceiling in tinybars |
+| `PER_TX_MAX_TINYBARS` | Yes | `HederaSigner` HBAR per-transaction ceiling in tinybars (set `30000000000` = 300 HBAR for Rail B ₹1,000+ buyer escrow orders) |
+| `MARKET_PER_TX_MAX_TINYBARS` | `render.yaml` default | Market agent per-tx HBAR spend ceiling in tinybars (`200000000` = 2.00 HBAR) |
 | `PER_TX_MAX_USDC_UNITS` | Yes | `HederaSigner` USDC per-transaction ceiling in base units |
 | `LOW_BALANCE_THRESHOLD_TINYBARS` | Yes | Mirror Node HBAR balance alert threshold |
 | `UPI_PAYMENT_WINDOW_MINUTES` | Yes | UPI payment window |

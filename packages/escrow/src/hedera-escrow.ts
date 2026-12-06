@@ -536,6 +536,8 @@ export class HederaEscrowCoordinator {
     asset: EscrowAsset;
     amountBaseUnits: bigint;
     idempotencyKey: string;
+    buyerAccount?: string | undefined;
+    isInternalDemoOrder?: boolean | undefined;
     inrPerUsd?: string | number | undefined;
     orderAmountPaise?: number | undefined;
     initialBalanceTinybars?: bigint | undefined;
@@ -617,6 +619,9 @@ export class HederaEscrowCoordinator {
       payerAccount: marketAccountId,
       costTinybars: totalFeeTinybars,
       txRef: `${createdAccount.transactionId},${associated.transactionId}`,
+      buyerAccount: input.buyerAccount ?? orderContext?.buyerAccount ?? undefined,
+      isInternalDemoOrder:
+        input.isInternalDemoOrder ?? orderContext?.isInternalDemoBuyer ?? undefined,
     });
 
     return {
@@ -748,12 +753,15 @@ export class HederaEscrowCoordinator {
     feeBps: number;
     idempotencyKey: string;
     orderAmountPaise?: number | undefined;
+    buyerAccount?: string | undefined;
+    isInternalDemoOrder?: boolean | undefined;
   }): Promise<{ escrow: EscrowRecord; txId: string; feeAmount: bigint; shopAmount: bigint }> {
     const found = await this.escrowService.getEscrowWithDeadline(input.escrowId);
     if (!found) {
       throw new EscrowPolicyViolationError(`Escrow ${input.escrowId} not found`);
     }
     const { escrow } = found;
+    const orderContext = await this.escrowService.getOrderContext(escrow.orderId);
     const shopAccountId = this.requireAccountId('shop');
     const marketAccountId = this.requireAccountId('market');
     if (escrow.state === 'Disputed') {
@@ -797,6 +805,9 @@ export class HederaEscrowCoordinator {
       idempotencyKey: input.idempotencyKey,
       feeBaseUnits: feeAmount,
       releaseTxHash: transactionId,
+      buyerAccount: input.buyerAccount ?? orderContext?.buyerAccount ?? undefined,
+      isInternalDemoOrder:
+        input.isInternalDemoOrder ?? orderContext?.isInternalDemoBuyer ?? undefined,
     });
 
     return {
@@ -1054,6 +1065,8 @@ export class HederaEscrowCoordinator {
     tokenId: string | undefined;
     totalAmountBaseUnits: bigint;
     feeBps: number;
+    buyerAccount?: string | undefined;
+    isInternalDemoOrder?: boolean | undefined;
     inrPerUsd?: string | number | undefined;
     orderAmountPaise?: number | undefined;
     isDisputeResolution: boolean;

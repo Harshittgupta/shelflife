@@ -264,7 +264,7 @@ describe.skipIf(!TEST_DATABASE_URL)(
         }),
       ).rejects.toThrow(InvalidEscrowTransitionError);
 
-      // Exactly 5 outbox events written for the 5 transitions, synced with orders.status
+      // Exactly 6 outbox events written (5 lifecycle transitions + atomic fee record), synced with orders.status
       const outboxRes = await pool.query<{ event: string }>(
         `SELECT event FROM ledger_outbox WHERE payload->>'escrowId' = $1 ORDER BY id ASC`,
         [created.escrow.id],
@@ -274,6 +274,7 @@ describe.skipIf(!TEST_DATABASE_URL)(
         'escrow_funded',
         'escrow_claimed',
         'escrow_confirmed',
+        'escrow_fee_collected',
         'escrow_released',
       ]);
 

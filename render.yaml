@@ -91,6 +91,8 @@ services:
         sync: false
       - key: PER_TX_MAX_TINYBARS
         sync: false
+      - key: MARKET_PER_TX_MAX_TINYBARS
+        value: '200000000'
       - key: PER_TX_MAX_USDC_UNITS
         sync: false
       - key: LOW_BALANCE_THRESHOLD_TINYBARS

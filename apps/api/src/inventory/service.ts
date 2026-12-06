@@ -605,8 +605,15 @@ export async function listPublicListings(
     params: StoredListingParams;
   }>(
     `SELECT l.id, l.batch_id, b.shop_id, s.name AS shop_name, s.ens_label, s.shop_type,
-            p.name AS product_name, p.category, p.gtin, b.qty, b.date_type,
-            b.expiry_date::text AS expiry_date, l.list_price_paise, l.params
+            p.name AS product_name, p.category, p.gtin, b.date_type,
+            b.expiry_date::text AS expiry_date, l.list_price_paise, l.params,
+            GREATEST(b.qty - COALESCE((
+              SELECT SUM(o.qty)
+                FROM orders o
+                JOIN listings l2 ON l2.id = o.listing_id
+               WHERE l2.batch_id = b.id
+                 AND o.status NOT IN ('Expired', 'Refunded', 'Cancelled')
+            ), 0), 0)::integer AS qty
        FROM listings l
        JOIN batches b ON b.id = l.batch_id
        JOIN products p ON p.id = b.product_id
@@ -620,7 +627,7 @@ export async function listPublicListings(
 
   const listings: ListingSummary[] = [];
   for (const r of res.rows) {
-    if (nowMs >= r.params.delistAtMs) continue;
+    if (r.qty <= 0 || nowMs >= r.params.delistAtMs) continue;
     listings.push(
       buildLiveListingView({
         id: r.id,

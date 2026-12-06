@@ -33,6 +33,25 @@ interface BatchItem {
   listing: BatchListingItem | null;
 }
 
+interface ShopClaimItem {
+  orderId: string;
+  productName: string;
+  qty: number;
+  totalPaise: number;
+  amountTinybars: string;
+  asset: string;
+  orderStatus: string;
+  escrowState: string | null;
+  buyerName: string;
+  buyerBadge: string | null;
+  deadlineIst: string;
+  hashscan: {
+    escrowAccountUrl: string | null;
+    releaseTxUrl: string | null;
+    refundTxUrl: string | null;
+  };
+}
+
 interface BarcodeDetectorLike {
   detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
 }
@@ -116,6 +135,9 @@ function initApp(): void {
   let session: ShopSessionState | null = readStoredSession();
   let shops: ShopOption[] = [];
   let batches: BatchItem[] = [];
+  let shopClaims: ShopClaimItem[] = [];
+  const handoffCodes = new Map<string, string>();
+  let handoffNotice = '';
   let draft: CaptureDraft = createEmptyCaptureDraft(session?.shop.id ?? '', '');
   let listPriceInrText = '';
   let authView: 'login' | 'register' = 'login';
@@ -193,6 +215,29 @@ function initApp(): void {
       batches = data.batches ?? [];
     } catch {
       batches = [];
+    }
+    render();
+  }
+
+  async function loadShopClaims(): Promise<void> {
+    if (!session) {
+      shopClaims = [];
+      return;
+    }
+    try {
+      const res = await fetch(apiUrl('/shop/claims'), {
+        headers: { Authorization: `Bearer ${session.token}` },
+        cache: 'no-store',
+      });
+      if (res.status === 401) {
+        clearSession('Session expired. Please log in again with your shop PIN.');
+        render();
+        return;
+      }
+      const data = (await res.json()) as { claims?: ShopClaimItem[] };
+      shopClaims = data.claims ?? [];
+    } catch {
+      shopClaims = [];
     }
     render();
   }
@@ -409,6 +454,47 @@ function initApp(): void {
       </section>
 
       <section class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <h2 style="margin:0; font-size:16px;">Pickup Handoffs (Rail B Escrow)</h2>
+          <button type="button" id="refresh-claims-btn" class="secondary" style="width:auto; padding:6px 10px;">Refresh</button>
+        </div>
+        ${handoffNotice ? `<p class="status">${esc(handoffNotice)}</p>` : ''}
+        ${
+          shopClaims.length === 0
+            ? '<p class="status">No buyer claims for this shop yet.</p>'
+            : shopClaims
+                .map((c) => {
+                  const codeVal = handoffCodes.get(c.orderId) ?? '';
+                  const buyerBadge = c.buyerBadge
+                    ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${esc(c.buyerBadge)}</span>`
+                    : '';
+                  const releaseLink = c.hashscan.releaseTxUrl
+                    ? ` · <a href="${esc(c.hashscan.releaseTxUrl)}" target="_blank" rel="noopener noreferrer">Release Tx</a>`
+                    : '';
+                  const refundLink = c.hashscan.refundTxUrl
+                    ? ` · <a href="${esc(c.hashscan.refundTxUrl)}" target="_blank" rel="noopener noreferrer">Refund Tx</a>`
+                    : '';
+                  const escrowLink = c.hashscan.escrowAccountUrl
+                    ? `<a href="${esc(c.hashscan.escrowAccountUrl)}" target="_blank" rel="noopener noreferrer">Escrow</a>`
+                    : '';
+                  return `<div style="border-top:1px solid #e6ece8; padding-top:10px; margin-top:10px;">
+                    <strong>${esc(c.productName)}</strong> × ${String(c.qty)} (${esc(formatInr(c.totalPaise))})<br/>
+                    <small>Buyer: ${esc(c.buyerName)}${buyerBadge} · Escrow: <strong>${esc(c.escrowState ?? c.orderStatus)}</strong> · Deadline ${esc(c.deadlineIst)} ${escrowLink ? `· ${escrowLink}` : ''}${releaseLink}${refundLink}</small>
+                    ${
+                      c.escrowState === 'Claimed'
+                        ? `<div class="row" style="margin-top:8px;">
+                            <input class="handoff-code-input" data-order-id="${esc(c.orderId)}" value="${esc(codeVal)}" placeholder="6-digit buyer pickup code" inputmode="numeric" />
+                            <button type="button" class="confirm-handoff-btn" data-order-id="${esc(c.orderId)}" ${busy ? 'disabled' : ''}>Confirm Handoff &amp; Release</button>
+                          </div>`
+                        : ''
+                    }
+                  </div>`;
+                })
+                .join('')
+        }
+      </section>
+
+      <section class="card">
         <h2 style="margin:0 0 8px; font-size:16px;">Your Shop's Batches &amp; Listings</h2>
         ${batchesHtml}
       </section>
@@ -464,7 +550,7 @@ function initApp(): void {
             loginPin = '';
             draft = createEmptyCaptureDraft(nextSession.shop.id, draft.capturedBy);
             statusText = `Signed in to ${nextSession.shop.name}. Ready to capture stock.`;
-            await loadBatches();
+            await Promise.all([loadBatches(), loadShopClaims()]);
           } catch (err: unknown) {
             errorText = err instanceof Error ? err.message : 'Login failed';
           } finally {
@@ -647,7 +733,7 @@ function initApp(): void {
           listPriceInrText = '';
           photoBytesLabel = '';
           productFoundInDb = false;
-          await loadBatches();
+          await Promise.all([loadBatches(), loadShopClaims()]);
         } catch (err: unknown) {
           errorText = err instanceof Error ? err.message : 'Failed to save batch';
         } finally {
@@ -656,12 +742,67 @@ function initApp(): void {
         }
       })();
     });
+
+    root.querySelector('#refresh-claims-btn')?.addEventListener('click', () => {
+      void loadShopClaims();
+    });
+    root.querySelectorAll<HTMLInputElement>('.handoff-code-input').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const orderId = inp.getAttribute('data-order-id') ?? '';
+        if (orderId) handoffCodes.set(orderId, inp.value);
+      });
+    });
+    root.querySelectorAll<HTMLButtonElement>('.confirm-handoff-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!session) return;
+        const activeSession = session;
+        const orderId = btn.getAttribute('data-order-id') ?? '';
+        const pickupCode = (handoffCodes.get(orderId) ?? '').trim();
+        if (!orderId || !pickupCode) {
+          errorText = 'Enter the buyer 6-digit pickup code first.';
+          render();
+          return;
+        }
+        void (async () => {
+          busy = true;
+          errorText = '';
+          handoffNotice = '';
+          render();
+          try {
+            const res = await fetch(apiUrl(`/orders/${encodeURIComponent(orderId)}/handoff`), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeSession.token}`,
+              },
+              body: JSON.stringify({ pickupCode, buyerConfirmed: true }),
+            });
+            const body = (await res.json()) as {
+              escrowState?: string;
+              releaseTxId?: string | null;
+              error?: string;
+            };
+            if (!res.ok) {
+              throw new Error(body.error ?? `Handoff failed (HTTP ${String(res.status)})`);
+            }
+            handoffCodes.delete(orderId);
+            handoffNotice = `Handoff confirmed -> Escrow ${body.escrowState ?? 'Released'}${body.releaseTxId ? ` (tx ${body.releaseTxId})` : ''}.`;
+            await Promise.all([loadBatches(), loadShopClaims()]);
+          } catch (err: unknown) {
+            errorText = err instanceof Error ? err.message : 'Handoff failed';
+          } finally {
+            busy = false;
+            render();
+          }
+        })();
+      });
+    });
   }
 
   render();
   void loadShops();
   if (session) {
-    void loadBatches();
+    void Promise.all([loadBatches(), loadShopClaims()]);
   }
 }
 

@@ -68,6 +68,7 @@ export class PiiLeakError extends Error {
 function scanValue(value: unknown, path: string): void {
   if (value === null || value === undefined) return;
   if (typeof value === 'string') {
+    if (/^[a-f0-9]{64}$/i.test(value)) return;
     if (EMAIL_OR_VPA_PATTERN.test(value)) {
       throw new PiiLeakError(`Possible email or UPI VPA found in public HCS field "${path}"`);
     }
@@ -148,11 +149,18 @@ export function summarizeRevenueAndCosts(
       continue;
     }
     const payerAccount = typeof record['payerAccount'] === 'string' ? record['payerAccount'] : '';
-    const isInternal =
+    const buyerAccount = typeof record['buyerAccount'] === 'string' ? record['buyerAccount'] : '';
+    const isInternalPayer =
       record['isInternal'] === true ||
       record['internal'] === true ||
       (ourAccounts !== undefined && payerAccount !== '' && ourAccounts.has(payerAccount));
-    if (record['type'] === 'forecast_call' && isInternal) {
+    const isInternalDemoOrder =
+      record['internalDemoOrder'] === true ||
+      (ourAccounts !== undefined && buyerAccount !== '' && ourAccounts.has(buyerAccount));
+    if (
+      (record['type'] === 'forecast_call' && isInternalPayer) ||
+      (record['type'] === 'fee' && (isInternalPayer || isInternalDemoOrder))
+    ) {
       excludedInternalRecords += 1;
       continue;
     }

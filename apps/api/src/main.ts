@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AccountId, Client } from '@hiero-ledger/sdk';
 import {
   createEnsUpdaterLoop,
   parseEnsConfig,
@@ -13,12 +14,14 @@ import {
   createHederaSignerFromEnv,
   usdCentsToTinybars,
 } from '@shelflife/hedera';
+import { DEFAULT_POLICY_CONFIG } from '@shelflife/policy';
 import {
   createInProcessMarketLoop,
   parseDemoPeriodStartMs,
   readPublicAgentLedger,
   resolveLedgerTopicMapFromEnv,
 } from './agents/market-runner.js';
+import { ClaimsCoordinator } from './claims/service.js';
 import { migrateUp } from './db/migrate.js';
 import { createDbPools } from './db/pool.js';
 import { createAppServer } from './server.js';
@@ -94,18 +97,80 @@ async function start(): Promise<void> {
         })
     : undefined;
 
+  const signer = createHederaSignerFromEnv(process.env);
+  const adminToken = process.env['ADMIN_TOKEN']?.trim() || undefined;
+  const rawRailBMin = Number(process.env['RAIL_B_MIN_ORDER_PAISE']?.trim() || '');
+  const rawPerOrderMax = Number(process.env['PER_ORDER_MAX_PAISE']?.trim() || '');
+  const policyConfig = {
+    ...DEFAULT_POLICY_CONFIG,
+    railBMinOrderPaise:
+      Number.isSafeInteger(rawRailBMin) && rawRailBMin > 0
+        ? rawRailBMin
+        : DEFAULT_POLICY_CONFIG.railBMinOrderPaise,
+    ...(Number.isSafeInteger(rawPerOrderMax) && rawPerOrderMax > 0
+      ? { perOrderMaxPaise: rawPerOrderMax }
+      : {}),
+  };
+
+  let claimsHederaClient: Client | null = null;
+  let claimsCoordinator: ClaimsCoordinator | undefined;
+  if (marketAccountId && process.env['MARKET_AGENT_PRIVATE_KEY']?.trim()) {
+    claimsHederaClient = network === 'mainnet' ? Client.forMainnet() : Client.forTestnet();
+    const hcsDest =
+      process.env['HCS_TOPIC_ORDERS']?.trim() ||
+      process.env['HCS_TOPIC_AGENT_DECISIONS']?.trim() ||
+      marketAccountId;
+    claimsHederaClient.setOperatorWith(
+      AccountId.fromString(marketAccountId),
+      signer.getPublicKey('market'),
+      (message) => {
+        const key = signer.authorize({
+          requestingService: 'claims-coordinator-operator',
+          reason: 'hedera_escrow_operator',
+          role: 'market',
+          txType: 'hcs_submit',
+          destination: hcsDest,
+          asset: 'HCS',
+        });
+        return Promise.resolve(key.sign(message));
+      },
+    );
+    claimsCoordinator = new ClaimsCoordinator({
+      writePool: pools.writePool,
+      readPool: pools.readPool,
+      mirrorNode,
+      signer,
+      hederaClient: claimsHederaClient,
+      policyConfig,
+      inrPerUsd: process.env['INR_PER_USD']?.trim() || '85',
+      ourAccounts,
+      defaultFeeBps: Number(process.env['FEE_DEFAULT_BPS']?.trim() || '200'),
+      handoffCodeSecret: process.env['HANDOFF_CODE_SECRET']?.trim() || adminToken,
+      network,
+    });
+  }
+
+  let latestClaimsSummary: Record<string, unknown> | null = null;
   const marketLoop =
     marketAccountId && process.env['MARKET_AGENT_PRIVATE_KEY']?.trim()
       ? createInProcessMarketLoop({
           writePool: pools.writePool,
           readPool: pools.readPool,
           mirrorNode,
-          signer: createHederaSignerFromEnv(process.env),
+          signer,
           marketAccountId,
           treasuryAccountId,
           usdcTokenId,
           ourAccounts,
           baseQuotePriceTinybars: priceTinybars,
+          onAfterCycle: claimsCoordinator
+            ? async () => {
+                latestClaimsSummary = (await claimsCoordinator.processAutoClaims({
+                  trigger: 'market_loop_tick',
+                })) as unknown as Record<string, unknown>;
+                return latestClaimsSummary;
+              }
+            : undefined,
         })
       : null;
 
@@ -122,9 +187,9 @@ async function start(): Promise<void> {
       })
     : null;
 
-  const adminToken = process.env['ADMIN_TOKEN']?.trim() || undefined;
   const runMarketCycle = marketLoop
     ? async (): Promise<Record<string, unknown>> => {
+        latestClaimsSummary = null;
         const res = await marketLoop.runTickOnce();
         if (!res) {
           return { ok: true, status: 'skipped or already running' };
@@ -134,7 +199,7 @@ async function start(): Promise<void> {
         }
         const d = res.decision;
         if (!d) {
-          return { ok: true, status: 'no action' };
+          return { ok: true, status: 'no action', claims: latestClaimsSummary };
         }
         const actionTaken = d.priceRaised || d.pausePaidSales || d.sweepAmountTinybars > 0n;
         return {
@@ -153,6 +218,7 @@ async function start(): Promise<void> {
           sweepTxId: res.sweepTxId,
           explanation: res.explanation,
           ledgerPublished: res.ledgerPublished,
+          claims: latestClaimsSummary,
         };
       }
     : undefined;
@@ -167,6 +233,8 @@ async function start(): Promise<void> {
     getAgents,
     adminToken,
     runMarketCycle,
+    claimsCoordinator,
+    onClaimsChanged: marketLoop ? () => marketLoop.flushOutbox() : undefined,
     webDistDir: existsSync(webDistDir) ? webDistDir : undefined,
     network,
   });
@@ -180,6 +248,7 @@ async function start(): Promise<void> {
   const shutdown = (): void => {
     marketLoop?.stop();
     ensLoop?.stop();
+    claimsHederaClient?.close();
     server.close(() => {
       void pools.close();
     });

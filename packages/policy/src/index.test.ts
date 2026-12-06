@@ -4,6 +4,7 @@ import {
   DEFAULT_COLD_CHAIN_CATEGORIES,
   DEFAULT_POLICY_CONFIG,
   HOUR_MS,
+  evaluateBuyerRuleForListing,
   evaluateClaimPolicy,
   evaluateListingPolicy,
   getIstCalendarDay,
@@ -480,5 +481,55 @@ describe('policy engine — property tests', () => {
       ),
       { numRuns: 1000 },
     );
+  });
+
+  it('evaluates descending-price buyer rules against max price, minQty, RAIL_B_MIN_ORDER_PAISE, and daily budget', () => {
+    const expiryAtMs = NOW + 48 * HOUR_MS;
+    const baseRules = {
+      categories: ['staples', 'bakery'],
+      maxPricePerUnitPaise: 25_000,
+      minQty: 4,
+      dailyBudgetPaise: 200_000,
+    };
+
+    // Too expensive initially (30,000 > buyer max 25,000) -> rejected
+    const tooExpensive = evaluateBuyerRuleForListing({
+      buyerStatus: 'active',
+      rules: baseRules,
+      buyerSpentTodayPaise: 0,
+      listing: baseListing({ expiryAtMs, pricePaise: 30_000, floorPaise: 10_000, availableQty: 5 }),
+    });
+    expect(tooExpensive.eligible).toBe(false);
+
+    // Price dropped to 22,000 -> lot = 5 * 22,000 = 110,000 >= RAIL_B_MIN_ORDER_PAISE -> claimed
+    const matched = evaluateBuyerRuleForListing({
+      buyerStatus: 'active',
+      rules: baseRules,
+      buyerSpentTodayPaise: 0,
+      listing: baseListing({ expiryAtMs, pricePaise: 22_000, floorPaise: 10_000, availableQty: 5 }),
+    });
+    expect(matched.eligible).toBe(true);
+    expect(matched.qty).toBe(5);
+    expect(matched.lotValuePaise).toBe(110_000);
+
+    // Lot below RAIL_B_MIN_ORDER_PAISE (4 * 20,000 = 80,000 < 100,000) -> rejected
+    const belowMinLot = evaluateBuyerRuleForListing({
+      buyerStatus: 'active',
+      rules: baseRules,
+      buyerSpentTodayPaise: 0,
+      listing: baseListing({ expiryAtMs, pricePaise: 20_000, floorPaise: 10_000, availableQty: 4 }),
+    });
+    expect(belowMinLot.eligible).toBe(false);
+
+    // Exhausted daily budget -> rejected (same IST day), resets on next IST day
+    const todayIst = getIstCalendarDay(NOW);
+    const overBudget = evaluateBuyerRuleForListing({
+      buyerStatus: 'active',
+      rules: baseRules,
+      buyerSpentTodayPaise: 150_000,
+      buyerSpentDayIst: todayIst,
+      listing: baseListing({ expiryAtMs, pricePaise: 22_000, floorPaise: 10_000, availableQty: 5 }),
+    });
+    expect(overBudget.eligible).toBe(false);
   });
 });

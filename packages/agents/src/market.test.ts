@@ -813,4 +813,122 @@ describe('MarketAgent deterministic treasury controller (§4.3, §4.12)', () => 
     ]);
     expect(snapWithPostTopUp.reconciliation.differenceTinybars).toBe(0n);
   });
+
+  it('classifies OUR_ACCOUNTS buyer orders as internal demo orders (excluded from outside revenue and operating costs, diff=0)', async () => {
+    const demoMs = Date.parse(DEFAULT_DEMO_PERIOD_START);
+    const postSec = Math.floor((demoMs + 60_000) / 1000);
+    const buyerAcct = '0.0.11747967';
+    const marketAcct = '0.0.11747969';
+    const escrowAcct = '0.0.11990001';
+    const createTx = `${marketAcct}-${String(postSec)}-000000001`;
+    const assocTx = `${marketAcct}-${String(postSec + 1)}-000000002`;
+    const releaseTx = `${escrowAcct}-${String(postSec + 2)}-000000003`;
+
+    // Start 0 -> pay 130,000,000 tinybars create+assoc fees -> receive 440,000,000 tinybars internal demo escrow fee
+    // Final balance = +310,000,000 tinybars
+    const feeMsgs = [
+      {
+        topic_id: '0.0.fee',
+        sequence_number: 1,
+        consensus_timestamp: `${String(postSec + 2)}.000000003`,
+        message: '',
+        text: '',
+        json: {
+          v: 1,
+          type: 'fee',
+          event: 'escrow_fee_collected',
+          orderId: 'order-demo-1',
+          escrowAccount: escrowAcct,
+          buyerAccount: buyerAcct,
+          internalDemoOrder: true,
+          asset: 'HBAR',
+          amount: '440000000',
+          txRef: releaseTx,
+          ts: new Date(demoMs + 120_000).toISOString(),
+        },
+      },
+    ];
+    const costMsgs = [
+      {
+        topic_id: '0.0.cost',
+        sequence_number: 1,
+        consensus_timestamp: `${String(postSec + 1)}.000000002`,
+        message: '',
+        text: '',
+        json: {
+          v: 1,
+          type: 'cost',
+          event: 'escrow_creation_cost',
+          category: 'escrow_create',
+          orderId: 'order-demo-1',
+          escrowAccount: escrowAcct,
+          buyerAccount: buyerAcct,
+          internalDemoOrder: true,
+          asset: 'HBAR',
+          amount: '130000000',
+          txRef: `${createTx},${assocTx}`,
+          ts: new Date(demoMs + 60_000).toISOString(),
+        },
+      },
+    ];
+
+    const snap = await readMarketLedgerFromHedera({
+      mirrorNode: {
+        fetchAccountBalance: () =>
+          Promise.resolve({ account: marketAcct, balance: 310_000_000, tokens: [] }),
+        fetchTopicMessages: (topicId) => {
+          if (topicId === '0.0.fee') return Promise.resolve(feeMsgs);
+          if (topicId === '0.0.cost') return Promise.resolve(costMsgs);
+          return Promise.resolve([]);
+        },
+        fetchAccountTransactions: () =>
+          Promise.resolve([
+            {
+              transaction_id: releaseTx,
+              consensus_timestamp: `${String(postSec + 2)}.000000003`,
+              result: 'SUCCESS',
+              name: 'CRYPTOTRANSFER',
+              transfers: [
+                { account: escrowAcct, amount: -22_000_000_000 },
+                { account: marketAcct, amount: 440_000_000 },
+              ],
+            },
+            {
+              transaction_id: assocTx,
+              consensus_timestamp: `${String(postSec + 1)}.000000002`,
+              result: 'SUCCESS',
+              name: 'TOKENASSOCIATE',
+              transfers: [{ account: marketAcct, amount: -50_000_000 }],
+            },
+            {
+              transaction_id: createTx,
+              consensus_timestamp: `${String(postSec)}.000000001`,
+              result: 'SUCCESS',
+              name: 'CRYPTOCREATEACCOUNT',
+              transfers: [{ account: marketAcct, amount: -80_000_000 }],
+            },
+          ]),
+      },
+      marketAccountId: marketAcct,
+      usdcTokenId: TESTNET_USDC_TOKEN_ID,
+      topics: { fees: '0.0.fee', costs: '0.0.cost' },
+      ourAccounts: new Set([buyerAcct, marketAcct]),
+      demoPeriodStartMs: demoMs,
+    });
+
+    // Neither outside revenue nor operating costs count internal demo order amounts
+    expect(snap.revenueByAsset['HBAR']).toBeUndefined();
+    expect(snap.demoPeriod.revenueByAsset['HBAR']).toBeUndefined();
+    expect(snap.operatingCostsByAsset['HBAR']).toBeUndefined();
+    expect(snap.demoPeriod.operatingCostsByAsset['HBAR']).toBeUndefined();
+
+    // Reported cleanly under separate internalDemoOrders bucket with reconciliation difference = 0
+    expect(snap.internalDemoOrders.orderCount).toBe(1);
+    expect(snap.internalDemoOrders.feesByAsset['HBAR']).toBe(440_000_000n);
+    expect(snap.internalDemoOrders.costsByAsset['HBAR']).toBe(130_000_000n);
+    expect(snap.internalDemoOrders.netByAsset['HBAR']).toBe(310_000_000n);
+    expect(snap.reconciliation.internalDemoFeesTinybars).toBe(440_000_000n);
+    expect(snap.reconciliation.differenceTinybars).toBe(0n);
+    expect(snap.reconciliation.reconciled).toBe(true);
+  });
 });

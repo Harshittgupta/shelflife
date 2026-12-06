@@ -435,3 +435,157 @@ export function evaluateClaimPolicy(
 
   return reasons.length === 0 ? { allowed: true, reasons: [] } : { allowed: false, reasons };
 }
+
+export interface BuyerAgentRules {
+  categories: readonly string[];
+  maxPricePerUnitPaise: number;
+  minQty: number;
+  maxQty?: number | undefined;
+  dailyBudgetPaise: number;
+}
+
+export interface BuyerListingMatchInput {
+  buyerStatus: string;
+  rules: BuyerAgentRules;
+  buyerSpentTodayPaise: number;
+  buyerSpentDayIst?: string | undefined;
+  listing: ListingPolicyInput;
+}
+
+export type BuyerListingMatchResult =
+  | {
+      eligible: true;
+      qty: number;
+      lotValuePaise: number;
+      reason: string;
+    }
+  | {
+      eligible: false;
+      qty: 0;
+      lotValuePaise: 0;
+      reason: string;
+    };
+
+/**
+ * Deterministic buyer-agent rule + Layer-1 Rail B policy check (§4.4, §4.6, §4.10).
+ * Checks buyer active status, allowed category, `currentPrice <= maxPricePerUnitPaise`,
+ * remaining quantity >= `minQty`, daily budget headroom, and `RAIL_B_MIN_ORDER_PAISE`.
+ */
+export function evaluateBuyerRuleForListing(
+  input: BuyerListingMatchInput,
+  config: PolicyConfig = DEFAULT_POLICY_CONFIG,
+): BuyerListingMatchResult {
+  if (input.buyerStatus !== 'active') {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason: `Buyer status "${input.buyerStatus}" is not active`,
+    };
+  }
+
+  const { rules, listing } = input;
+  if (
+    !isPosSafeInt(rules.maxPricePerUnitPaise) ||
+    !isPosSafeInt(rules.minQty) ||
+    !isNonNegSafeInt(rules.dailyBudgetPaise) ||
+    !isPosSafeInt(listing.pricePaise) ||
+    !isNonNegSafeInt(listing.availableQty)
+  ) {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason: 'Invalid buyer rule or listing numbers',
+    };
+  }
+
+  const allowedCats = new Set(rules.categories.map(normalizeCategory).filter(Boolean));
+  if (
+    allowedCats.size > 0 &&
+    !allowedCats.has('*') &&
+    !allowedCats.has(normalizeCategory(listing.category))
+  ) {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason: `Category "${listing.category}" not in buyer categories`,
+    };
+  }
+
+  if (listing.pricePaise > rules.maxPricePerUnitPaise) {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason: `Current price ${String(listing.pricePaise)} paise exceeds buyer max ${String(rules.maxPricePerUnitPaise)} paise`,
+    };
+  }
+
+  if (listing.availableQty < rules.minQty) {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason: `Available qty ${String(listing.availableQty)} is below buyer minQty ${String(rules.minQty)}`,
+    };
+  }
+
+  const currentIstDay = getIstCalendarDay(listing.nowMs);
+  const effectiveSpentToday =
+    input.buyerSpentDayIst !== undefined && input.buyerSpentDayIst !== currentIstDay
+      ? 0
+      : input.buyerSpentTodayPaise;
+  const remainingBudgetPaise = Math.max(0, rules.dailyBudgetPaise - effectiveSpentToday);
+  const maxByBudget = Math.floor(remainingBudgetPaise / listing.pricePaise);
+  const maxByOrderCap =
+    config.perOrderMaxPaise !== undefined
+      ? Math.floor(config.perOrderMaxPaise / listing.pricePaise)
+      : listing.availableQty;
+  const maxAllowedByRule =
+    rules.maxQty !== undefined
+      ? Math.min(listing.availableQty, rules.maxQty)
+      : listing.availableQty;
+  const claimQty = Math.min(maxAllowedByRule, maxByBudget, maxByOrderCap);
+
+  if (claimQty < rules.minQty) {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason:
+        maxByBudget < rules.minQty
+          ? 'Insufficient remaining buyer daily budget for minimum quantity'
+          : 'Order per-order cap cannot fit minimum quantity',
+    };
+  }
+
+  const policyDecision = evaluateClaimPolicy(
+    {
+      ...listing,
+      qty: claimQty,
+      buyerDailyCapPaise: rules.dailyBudgetPaise,
+      buyerSpentTodayPaise: effectiveSpentToday,
+      buyerSpentDayIst: currentIstDay,
+      rail: 'hedera_escrow',
+    },
+    config,
+  );
+  if (!policyDecision.allowed) {
+    return {
+      eligible: false,
+      qty: 0,
+      lotValuePaise: 0,
+      reason: policyDecision.reasons.map((r) => r.message).join('; '),
+    };
+  }
+
+  const lotValuePaise = claimQty * listing.pricePaise;
+  return {
+    eligible: true,
+    qty: claimQty,
+    lotValuePaise,
+    reason: `Matched ${listing.category}: price ${String(listing.pricePaise)} <= buyer max ${String(rules.maxPricePerUnitPaise)} paise, qty ${String(claimQty)}, lot ${String(lotValuePaise)} paise >= Rail B min`,
+  };
+}

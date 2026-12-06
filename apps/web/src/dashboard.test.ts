@@ -369,5 +369,102 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
     expect(withListingsAndAdmin).toContain('Pending Shops (1)');
     expect(withListingsAndAdmin).toContain('Ramesh General Store');
     expect(withListingsAndAdmin).toContain('data-approve-shop-id="shop-pending-1"');
+    expect(withListingsAndAdmin).toContain('href="/buyer"');
+    expect(withListingsAndAdmin).not.toContain('Live Claims');
+
+    const withClaimsAndDemoOrders = renderDashboardHtml({
+      ...base,
+      hasAdminToken: true,
+      ledgerState: {
+        status: 'ready',
+        data: {
+          network: 'testnet',
+          source: 'hedera_mirror_node_and_hcs',
+          marketAccount: {
+            accountId: '0.0.991100',
+            balanceTinybars: '500000000',
+            usdcUnits: '0',
+            hashscanUrl: 'https://hashscan.io/testnet/account/0.0.991100',
+          },
+          treasuryAccount: null,
+          totals: {
+            countedRecords: 1,
+            excludedVerificationRecords: 0,
+            excludedInternalRecords: 1,
+            revenueByAsset: {},
+            costsByAsset: {},
+            trailing7dRevenueByAsset: {},
+            trailing7dCostsByAsset: {},
+          },
+          internalDemoOrders: {
+            orderCount: 1,
+            feesByAsset: { HBAR: '4000000' },
+            costsByAsset: { HBAR: '1000000' },
+            netByAsset: { HBAR: '3000000' },
+          },
+          recentEntries: [],
+        },
+      },
+      claimsState: {
+        status: 'ready',
+        data: {
+          claims: [
+            {
+              orderId: 'ord-1',
+              listingId: 'list-1',
+              productName: 'Parle-G Bulk Pack',
+              category: 'biscuits',
+              qty: 10,
+              pricePaise: 10000,
+              totalPaise: 100000,
+              amountTinybars: '2000000000',
+              asset: 'HBAR',
+              orderStatus: 'Released',
+              escrowAccount: '0.0.123456',
+              escrowState: 'Released',
+              shopName: 'Team Demo Kirana',
+              shopBadge: 'Team demo shop',
+              buyerName: 'Team Demo Buyer',
+              buyerType: 'team_demo',
+              buyerBadge: 'Team demo buyer',
+              internalDemoOrder: true,
+              deadlineIst: '2026-12-07T12:00:00+05:30',
+              hashscan: {
+                escrowAccountUrl: 'https://hashscan.io/testnet/account/0.0.123456',
+                createTxUrl: 'https://hashscan.io/testnet/transaction/0.0.1-1-1',
+                associateTxUrl: null,
+                fundingTxUrl: 'https://hashscan.io/testnet/transaction/0.0.2-2-2',
+                releaseTxUrl: 'https://hashscan.io/testnet/transaction/0.0.3-3-3',
+                refundTxUrl: null,
+              },
+            },
+          ],
+        },
+      },
+      adminBuyersState: {
+        pilotCount: 1,
+        teamDemoCount: 0,
+        buyers: [
+          {
+            id: 'buyer-pending-1',
+            name: 'Ashram Kitchen',
+            type: 'ngo',
+            buyerType: 'pilot',
+            badge: null,
+            status: 'pending',
+            hederaAccount: null,
+            dailyLimitPaise: 200000,
+            createdAt: '2026-12-06T09:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    expect(withClaimsAndDemoOrders).toContain('Live Claims (Rail B Escrow)');
+    expect(withClaimsAndDemoOrders).toContain('Team demo buyer');
+    expect(withClaimsAndDemoOrders).toContain('Team demo shop');
+    expect(withClaimsAndDemoOrders).toContain('Internal Demo Orders (1 OUR_ACCOUNTS orders)');
+    expect(withClaimsAndDemoOrders).toContain('Pending Buyers (1)');
+    expect(withClaimsAndDemoOrders).toContain('data-approve-buyer-id="buyer-pending-1"');
   });
 });

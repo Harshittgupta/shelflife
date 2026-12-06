@@ -18,9 +18,11 @@ import {
   checkAgentBalances,
   computeLedgerUsdEstimate,
   computePerOrderMaxUsdcUnits,
+  createHederaSignerFromEnv,
   findOutboxSequenceInMessages,
   formatMicroUsd,
   isCountedLedgerRecord,
+  paiseToTinybars,
   provisionHcsTopicsInEnvFile,
   provisionTreasuryAccountInEnvFile,
   summarizeRevenueAndCosts,
@@ -886,5 +888,74 @@ describe('treasury & HCS topic setup scripts (§4.7)', () => {
     expect(est.outsideRevenueUsd).toBe('$0.15');
     expect(est.costsUsd).toBe('$0.60');
     expect(est.netUsd).toBe('-$0.45');
+  });
+
+  it('enforces per-role HBAR cap (300 HBAR buyer, 2 HBAR market) and converts INR paise to tinybars', () => {
+    const buyerKey = PrivateKey.generateECDSA().toStringDer();
+    const marketKey = PrivateKey.generateECDSA().toStringDer();
+    const signer = createHederaSignerFromEnv({
+      BUYER_AGENT_ACCOUNT_ID: '0.0.1001',
+      BUYER_AGENT_PRIVATE_KEY: buyerKey,
+      MARKET_AGENT_ACCOUNT_ID: '0.0.1002',
+      MARKET_AGENT_PRIVATE_KEY: marketKey,
+      TREASURY_ACCOUNT_ID: '0.0.1003',
+      PER_TX_MAX_TINYBARS: '30000000000',
+      MARKET_PER_TX_MAX_TINYBARS: '200000000',
+    });
+    signer.allowDestination('0.0.9999');
+
+    // Buyer can authorize 250 HBAR transfer
+    expect(() =>
+      signer.authorize({
+        requestingService: 'test',
+        reason: 'fund escrow',
+        role: 'buyer',
+        txType: 'crypto_transfer',
+        destination: '0.0.9999',
+        asset: 'HBAR',
+        amountBaseUnits: 25_000_000_000n,
+      }),
+    ).not.toThrow();
+
+    // Market remains capped at 2 HBAR (200,000,000 tinybars) for outgoing transfers
+    expect(() =>
+      signer.authorize({
+        requestingService: 'test',
+        reason: 'market sweep over cap',
+        role: 'market',
+        txType: 'treasury_sweep',
+        destination: '0.0.1003',
+        asset: 'HBAR',
+        amountBaseUnits: 300_000_000n,
+      }),
+    ).toThrow(/PER_TX_MAX_TINYBARS/);
+
+    // Escrow create metadata uses the global PER_TX_MAX_TINYBARS ceiling
+    expect(() =>
+      signer.authorize({
+        requestingService: 'test',
+        reason: 'create escrow',
+        role: 'market',
+        txType: 'escrow_create',
+        destination: '0.0.1002',
+        asset: 'HBAR',
+        amountBaseUnits: 25_000_000_000n,
+        isEscrowOperation: true,
+      }),
+    ).not.toThrow();
+
+    // paiseToTinybars at INR_PER_USD=85 and $0.05/HBAR -> Rs 1,000 (100,000 paise) ≈ 235.294 HBAR
+    const rate = {
+      current_rate: {
+        cent_equivalent: 150_000,
+        hbar_equivalent: 30_000,
+        expiration_time: 1800000000,
+      },
+      next_rate: { cent_equivalent: 150_000, hbar_equivalent: 30_000, expiration_time: 1800003600 },
+      timestamp: '1796540000.000000000',
+    };
+    const tinybars = paiseToTinybars(100_000, '85', rate);
+    // 1000 INR / 85 = 11.76470588 USD = 1176.470588 cents / 5 cents/HBAR = 235.29411765 HBAR
+    expect(tinybars).toBe(23_529_411_765n);
   });
 });

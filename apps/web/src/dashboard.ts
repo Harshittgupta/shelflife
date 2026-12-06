@@ -1,9 +1,11 @@
 import './styles.css';
 import {
   renderDashboardHtml,
+  type AdminBuyersResponse,
   type AdminShopsResponse,
   type AgentLedgerResponse,
   type AgentsResponse,
+  type ClaimsResponse,
   type DashboardViewState,
   type ListingsResponse,
   type QuotePaymentRequirementView,
@@ -63,6 +65,7 @@ function initDashboard(): void {
     ledgerState: { status: 'loading' },
     agentsState: { status: 'loading' },
     listingsState: { status: 'loading' },
+    claimsState: { status: 'loading' },
     quoteProbe: { status: 'loading', probeUrl: fullQuoteUrl, accepts: [] },
     hasAdminToken: readStoredAdminToken() !== null,
     adminBusy: false,
@@ -86,22 +89,38 @@ function initDashboard(): void {
         }
       });
     });
+    root.querySelectorAll<HTMLButtonElement>('.approve-buyer-btn').forEach((approveBtn) => {
+      approveBtn.addEventListener('click', () => {
+        const buyerId = approveBtn.getAttribute('data-approve-buyer-id') ?? '';
+        if (buyerId) {
+          void approvePendingBuyer(buyerId);
+        }
+      });
+    });
   };
 
   async function refreshAll(): Promise<void> {
     const adminToken = readStoredAdminToken();
-    const [ledgerRes, agentsRes, quoteRes, listingsRes, adminShopsRes] = await Promise.allSettled([
-      fetch(apiUrl('/agent/ledger'), { cache: 'no-store' }),
-      fetch(apiUrl('/agents'), { cache: 'no-store' }),
-      fetch(apiUrl(quotePath), { cache: 'no-store' }),
-      fetch(apiUrl('/listings'), { cache: 'no-store' }),
-      adminToken
-        ? fetch(apiUrl('/admin/shops'), {
-            cache: 'no-store',
-            headers: { Authorization: `Bearer ${adminToken}` },
-          })
-        : Promise.resolve(null),
-    ]);
+    const [ledgerRes, agentsRes, quoteRes, listingsRes, claimsRes, adminShopsRes, adminBuyersRes] =
+      await Promise.allSettled([
+        fetch(apiUrl('/agent/ledger'), { cache: 'no-store' }),
+        fetch(apiUrl('/agents'), { cache: 'no-store' }),
+        fetch(apiUrl(quotePath), { cache: 'no-store' }),
+        fetch(apiUrl('/listings'), { cache: 'no-store' }),
+        fetch(apiUrl('/claims'), { cache: 'no-store' }),
+        adminToken
+          ? fetch(apiUrl('/admin/shops'), {
+              cache: 'no-store',
+              headers: { Authorization: `Bearer ${adminToken}` },
+            })
+          : Promise.resolve(null),
+        adminToken
+          ? fetch(apiUrl('/admin/buyers'), {
+              cache: 'no-store',
+              headers: { Authorization: `Bearer ${adminToken}` },
+            })
+          : Promise.resolve(null),
+      ]);
 
     if (ledgerRes.status === 'fulfilled') {
       if (ledgerRes.value.ok) {
@@ -174,6 +193,15 @@ function initDashboard(): void {
       state.listingsState = { status: 'error', message: 'Unavailable' };
     }
 
+    if (claimsRes.status === 'fulfilled' && claimsRes.value.ok) {
+      state.claimsState = {
+        status: 'ready',
+        data: (await claimsRes.value.json()) as ClaimsResponse,
+      };
+    } else {
+      state.claimsState = { status: 'error', message: 'Unavailable' };
+    }
+
     if (
       adminShopsRes.status === 'fulfilled' &&
       adminShopsRes.value !== null &&
@@ -184,7 +212,50 @@ function initDashboard(): void {
       state.adminShopsState = undefined;
     }
 
+    if (
+      adminBuyersRes.status === 'fulfilled' &&
+      adminBuyersRes.value !== null &&
+      adminBuyersRes.value.ok
+    ) {
+      state.adminBuyersState = (await adminBuyersRes.value.json()) as AdminBuyersResponse;
+    } else if (!adminToken) {
+      state.adminBuyersState = undefined;
+    }
+
     render();
+  }
+
+  async function approvePendingBuyer(buyerId: string): Promise<void> {
+    const token = readStoredAdminToken();
+    if (!token || state.adminBusy) return;
+    state.adminBusy = true;
+    state.adminStatusMessage = '';
+    render();
+    try {
+      const res = await fetch(apiUrl(`/admin/buyers/${encodeURIComponent(buyerId)}/approve`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ approvedBy: 'operator-ui' }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        buyer?: { name: string; id: string };
+        error?: string;
+      };
+      if (!res.ok || !body.buyer) {
+        state.adminStatusMessage = `Approve buyer failed (${String(res.status)}): ${body.error ?? 'error'}`;
+      } else {
+        state.adminStatusMessage = `Approved buyer ${body.buyer.name} (${body.buyer.id}).`;
+        await refreshAll();
+      }
+    } catch (err: unknown) {
+      state.adminStatusMessage = err instanceof Error ? err.message : 'Request failed';
+    } finally {
+      state.adminBusy = false;
+      render();
+    }
   }
 
   async function approvePendingShop(shopId: string): Promise<void> {

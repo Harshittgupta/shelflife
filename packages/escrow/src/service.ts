@@ -230,7 +230,10 @@ export class EscrowService {
     idempotencyKey: string;
     feeBaseUnits?: bigint | undefined;
     releaseTxHash?: string | undefined;
+    buyerAccount?: string | undefined;
+    isInternalDemoOrder?: boolean | undefined;
   }): Promise<EscrowTransitionResult> {
+    const internalDemo = input.isInternalDemoOrder === true;
     return this.transitionEscrow({
       escrowId: input.escrowId,
       toState: 'Released',
@@ -239,6 +242,30 @@ export class EscrowService {
       extraPayload: {
         ...(input.feeBaseUnits !== undefined ? { feeAmount: input.feeBaseUnits.toString() } : {}),
         ...(input.releaseTxHash ? { txRef: input.releaseTxHash } : {}),
+        ...(input.buyerAccount ? { buyerAccount: input.buyerAccount } : {}),
+        ...(input.isInternalDemoOrder !== undefined
+          ? { internalDemoOrder: internalDemo, isInternal: internalDemo }
+          : {}),
+      },
+      onLockedRow: async (client, row) => {
+        if (input.feeBaseUnits !== undefined && input.feeBaseUnits > 0n) {
+          await this.insertOutboxEvent(client, 'escrow_fee_collected', 'fees', {
+            v: 1,
+            type: 'fee',
+            event: 'escrow_fee_collected',
+            orderId: row.order_id,
+            escrowId: row.id,
+            escrowAccount: row.hedera_account,
+            asset: row.asset,
+            amount: input.feeBaseUnits.toString(),
+            ...(input.releaseTxHash ? { txRef: input.releaseTxHash } : {}),
+            ...(input.buyerAccount ? { buyerAccount: input.buyerAccount } : {}),
+            ...(input.isInternalDemoOrder !== undefined
+              ? { internalDemoOrder: internalDemo, isInternal: internalDemo }
+              : {}),
+            ts: new Date().toISOString(),
+          });
+        }
       },
     });
   }
@@ -410,6 +437,8 @@ export class EscrowService {
     payerAccount: string;
     costTinybars: bigint;
     txRef: string;
+    buyerAccount?: string | undefined;
+    isInternalDemoOrder?: boolean | undefined;
   }): Promise<EscrowTransitionResult> {
     const key = requireIdempotencyKey(input.idempotencyKey);
     const endpoint = `escrow:creation_cost:${input.escrowId}`;
@@ -432,6 +461,7 @@ export class EscrowService {
         v: 1,
         type: 'cost',
         event: 'escrow_creation_cost',
+        category: 'escrow_create',
         orderId: escrow.orderId,
         escrowId: escrow.id,
         escrowAccount: escrow.hederaAccount,
@@ -439,17 +469,36 @@ export class EscrowService {
         asset: 'HBAR',
         amount: input.costTinybars.toString(),
         txRef: input.txRef,
+        ...(input.buyerAccount ? { buyerAccount: input.buyerAccount } : {}),
+        ...(input.isInternalDemoOrder !== undefined
+          ? {
+              internalDemoOrder: input.isInternalDemoOrder,
+              isInternal: input.isInternalDemoOrder,
+            }
+          : {}),
         ts: new Date().toISOString(),
       });
       return escrow;
     });
   }
 
-  async getOrderContext(
-    orderId: string,
-  ): Promise<{ inrPerUsd: string | null; deadlineMs: number } | null> {
-    const res = await this.pool.query<{ inr_per_usd: string | null; deadline: Date }>(
-      `SELECT inr_per_usd::text AS inr_per_usd, deadline FROM orders WHERE id = $1`,
+  async getOrderContext(orderId: string): Promise<{
+    inrPerUsd: string | null;
+    deadlineMs: number;
+    buyerAccount?: string | null | undefined;
+    isInternalDemoBuyer?: boolean | undefined;
+  } | null> {
+    const res = await this.pool.query<{
+      inr_per_usd: string | null;
+      deadline: Date;
+      buyer_account: string | null;
+      buyer_type: string | null;
+    }>(
+      `SELECT o.inr_per_usd::text AS inr_per_usd, o.deadline,
+              b.hedera_account AS buyer_account, b.buyer_type
+         FROM orders o
+         JOIN buyers b ON b.id = o.buyer_id
+        WHERE o.id = $1`,
       [orderId],
     );
     const row = res.rows[0];
@@ -457,6 +506,8 @@ export class EscrowService {
     return {
       inrPerUsd: row.inr_per_usd,
       deadlineMs: row.deadline.getTime(),
+      buyerAccount: row.buyer_account,
+      isInternalDemoBuyer: row.buyer_type === 'team_demo',
     };
   }
 

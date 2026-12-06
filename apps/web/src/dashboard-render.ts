@@ -22,6 +22,13 @@ export interface MirrorInflowTransferView {
   afterDemoStart?: boolean | undefined;
 }
 
+export interface InternalDemoOrdersView {
+  orderCount: number;
+  feesByAsset: Record<string, string>;
+  costsByAsset: Record<string, string>;
+  netByAsset: Record<string, string>;
+}
+
 export interface AgentLedgerResponse {
   network: string;
   source: string;
@@ -47,6 +54,7 @@ export interface AgentLedgerResponse {
     trailing7dRevenueByAsset: Record<string, string>;
     trailing7dCostsByAsset: Record<string, string>;
   };
+  internalDemoOrders?: InternalDemoOrdersView | undefined;
   demoPeriod?:
     | {
         demoPeriodStart: string;
@@ -60,6 +68,7 @@ export interface AgentLedgerResponse {
     | {
         capitalTinybars: string;
         internalSelfTestTinybars: string;
+        internalDemoFeesTinybars?: string | undefined;
         escrowReturnsTinybars: string;
         postDemoTopUpTinybars?: string | undefined;
         postDemoTopUpsDetected?: boolean | undefined;
@@ -72,6 +81,7 @@ export interface AgentLedgerResponse {
         startingBalanceTinybars: string;
         capitalTinybars: string;
         internalSelfTestTinybars: string;
+        internalDemoFeesTinybars?: string | undefined;
         escrowReturnsTinybars: string;
         outsideRevenueTinybars: string;
         costsTinybars: string;
@@ -189,6 +199,58 @@ export interface AdminShopView {
   createdAt: string;
 }
 
+export interface PublicClaimView {
+  orderId: string;
+  listingId: string;
+  productName: string;
+  category: string;
+  qty: number;
+  pricePaise: number;
+  totalPaise: number;
+  amountTinybars: string;
+  asset: string;
+  orderStatus: string;
+  escrowAccount: string | null;
+  escrowState: string | null;
+  shopName: string;
+  shopBadge: string | null;
+  buyerName: string;
+  buyerType: string;
+  buyerBadge: string | null;
+  internalDemoOrder: boolean;
+  deadlineIst: string;
+  hashscan: {
+    escrowAccountUrl: string | null;
+    createTxUrl: string | null;
+    associateTxUrl: string | null;
+    fundingTxUrl: string | null;
+    releaseTxUrl: string | null;
+    refundTxUrl: string | null;
+  };
+}
+
+export interface ClaimsResponse {
+  claims: PublicClaimView[];
+}
+
+export interface AdminBuyerView {
+  id: string;
+  name: string;
+  type: string;
+  buyerType: string;
+  badge: string | null;
+  status: string;
+  hederaAccount: string | null;
+  dailyLimitPaise: number;
+  createdAt: string;
+}
+
+export interface AdminBuyersResponse {
+  buyers: AdminBuyerView[];
+  pilotCount: number;
+  teamDemoCount: number;
+}
+
 export interface AdminShopsResponse {
   shops: AdminShopView[];
   pilotCount: number;
@@ -209,7 +271,13 @@ export interface DashboardViewState {
     | { status: 'error'; message: string }
     | { status: 'ready'; data: ListingsResponse }
     | undefined;
+  claimsState?:
+    | { status: 'loading' }
+    | { status: 'error'; message: string }
+    | { status: 'ready'; data: ClaimsResponse }
+    | undefined;
   adminShopsState?: AdminShopsResponse | undefined;
+  adminBuyersState?: AdminBuyersResponse | undefined;
   quoteProbe: QuoteProbeView;
   hasAdminToken: boolean;
   adminBusy: boolean;
@@ -390,6 +458,18 @@ function renderBooksSection(state: DashboardViewState['ledgerState']): string {
         <div class="stat-sub">${d.totals.setupTestingCostsByAsset || d.totals.operatingCostsByAsset ? `Setup/testing: ${escHtml(formatAssetSummary(d.totals.setupTestingCostsByAsset ?? {}))} · Operating: ${escHtml(formatAssetSummary(d.totals.operatingCostsByAsset ?? {}))}` : `Net: ${escHtml(formatNetSummary(d.totals.revenueByAsset, d.totals.costsByAsset))}`}${d.usdEstimate ? ` · All-time USD Net Est: <strong>${escHtml(d.usdEstimate.netUsd)}</strong>` : ''}</div>
       </div>
       ${
+        d.internalDemoOrders &&
+        (d.internalDemoOrders.orderCount > 0 ||
+          Object.keys(d.internalDemoOrders.feesByAsset).length > 0 ||
+          Object.keys(d.internalDemoOrders.costsByAsset).length > 0)
+          ? `<div class="stat">
+              <div class="stat-label">Internal Demo Orders (${String(d.internalDemoOrders.orderCount)} OUR_ACCOUNTS orders)</div>
+              <div class="stat-value">Fees: ${escHtml(formatAssetSummary(d.internalDemoOrders.feesByAsset))} · Costs: ${escHtml(formatAssetSummary(d.internalDemoOrders.costsByAsset))}</div>
+              <div class="stat-sub">Excluded from outside revenue &amp; operating costs · Net: ${escHtml(formatNetSummary(d.internalDemoOrders.feesByAsset, d.internalDemoOrders.costsByAsset))}</div>
+            </div>`
+          : ''
+      }
+      ${
         d.capital
           ? `<div class="stat">
               <div class="stat-label">Capital from Our Accounts (Seed + Top-Up)</div>
@@ -403,7 +483,7 @@ function renderBooksSection(state: DashboardViewState['ledgerState']): string {
           ? `<div class="stat">
               <div class="stat-label">HBAR Reconciliation</div>
               <div class="stat-value">${d.reconciliation.reconciled ? 'Reconciled (0 diff)' : `Diff: ${escHtml(formatFixedUnits(d.reconciliation.differenceTinybars, 8))} HBAR (${escHtml(d.reconciliation.differenceTinybars)} tinybars)`}</div>
-              <div class="stat-sub">Start ${escHtml(formatFixedUnits(d.reconciliation.startingBalanceTinybars, 8))} + Capital ${escHtml(formatFixedUnits(d.reconciliation.capitalTinybars, 8))} + Internal ${escHtml(formatFixedUnits(d.reconciliation.internalSelfTestTinybars, 8))} + Escrow Returns ${escHtml(formatFixedUnits(d.reconciliation.escrowReturnsTinybars, 8))} + Revenue ${escHtml(formatFixedUnits(d.reconciliation.outsideRevenueTinybars, 8))} − Costs ${escHtml(formatFixedUnits(d.reconciliation.costsTinybars, 8))} − Sweeps ${escHtml(formatFixedUnits(d.reconciliation.treasurySweepsTinybars, 8))} = ${escHtml(formatFixedUnits(d.reconciliation.expectedBalanceTinybars, 8))} HBAR (actual ${escHtml(formatFixedUnits(d.reconciliation.actualBalanceTinybars, 8))} HBAR)</div>
+              <div class="stat-sub">Start ${escHtml(formatFixedUnits(d.reconciliation.startingBalanceTinybars, 8))} + Capital ${escHtml(formatFixedUnits(d.reconciliation.capitalTinybars, 8))} + Internal ${escHtml(formatFixedUnits(d.reconciliation.internalSelfTestTinybars, 8))}${d.reconciliation.internalDemoFeesTinybars && d.reconciliation.internalDemoFeesTinybars !== '0' ? ` + Internal Demo Fees ${escHtml(formatFixedUnits(d.reconciliation.internalDemoFeesTinybars, 8))}` : ''} + Escrow Returns ${escHtml(formatFixedUnits(d.reconciliation.escrowReturnsTinybars, 8))} + Revenue ${escHtml(formatFixedUnits(d.reconciliation.outsideRevenueTinybars, 8))} − Costs ${escHtml(formatFixedUnits(d.reconciliation.costsTinybars, 8))} − Sweeps ${escHtml(formatFixedUnits(d.reconciliation.treasurySweepsTinybars, 8))} = ${escHtml(formatFixedUnits(d.reconciliation.expectedBalanceTinybars, 8))} HBAR (actual ${escHtml(formatFixedUnits(d.reconciliation.actualBalanceTinybars, 8))} HBAR)</div>
             </div>`
           : ''
       }
@@ -637,6 +717,93 @@ function renderListingsSection(state: DashboardViewState['listingsState']): stri
   </section>`;
 }
 
+function renderClaimsSection(state: DashboardViewState['claimsState']): string {
+  if (!state || state.status !== 'ready' || state.data.claims.length === 0) {
+    return '';
+  }
+  return `<section class="card" aria-label="Live claims">
+    <h2>Live Claims (Rail B Escrow)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Listing</th><th>Buyer</th><th>Qty / Price Paid</th><th>Escrow Status</th><th>HashScan Proofs</th></tr>
+        </thead>
+        <tbody>
+          ${state.data.claims
+            .map((c) => {
+              const shopBadge = c.shopBadge
+                ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${escHtml(c.shopBadge)}</span>`
+                : '';
+              const buyerBadge = c.buyerBadge
+                ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${escHtml(c.buyerBadge)}</span>`
+                : '';
+              const links = [
+                c.hashscan.escrowAccountUrl
+                  ? `<a href="${escHtml(c.hashscan.escrowAccountUrl)}" target="_blank" rel="noopener noreferrer">Escrow</a>`
+                  : '',
+                c.hashscan.createTxUrl
+                  ? `<a href="${escHtml(c.hashscan.createTxUrl)}" target="_blank" rel="noopener noreferrer">Create</a>`
+                  : '',
+                c.hashscan.associateTxUrl
+                  ? `<a href="${escHtml(c.hashscan.associateTxUrl)}" target="_blank" rel="noopener noreferrer">Assoc</a>`
+                  : '',
+                c.hashscan.fundingTxUrl
+                  ? `<a href="${escHtml(c.hashscan.fundingTxUrl)}" target="_blank" rel="noopener noreferrer">Fund</a>`
+                  : '',
+                c.hashscan.releaseTxUrl
+                  ? `<a href="${escHtml(c.hashscan.releaseTxUrl)}" target="_blank" rel="noopener noreferrer">Release</a>`
+                  : '',
+                c.hashscan.refundTxUrl
+                  ? `<a href="${escHtml(c.hashscan.refundTxUrl)}" target="_blank" rel="noopener noreferrer">Refund</a>`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return `<tr>
+                <td><strong>${escHtml(c.productName)}</strong><br/><span class="stat-sub">${escHtml(c.shopName)}${shopBadge}</span></td>
+                <td>${escHtml(c.buyerName)}${buyerBadge}<br/><span class="stat-sub">${escHtml(c.buyerType)}</span></td>
+                <td>Qty ${String(c.qty)} · <strong>${escHtml(formatInrPaise(c.totalPaise))}</strong><br/><span class="stat-sub">${escHtml(formatFixedUnits(c.amountTinybars, 8))} ${escHtml(c.asset)}</span></td>
+                <td><strong>${escHtml(c.escrowState ?? c.orderStatus)}</strong><br/><span class="stat-sub">Deadline ${escHtml(c.deadlineIst)}</span></td>
+                <td>${links || '—'}</td>
+              </tr>`;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  </section>`;
+}
+
+function renderPendingBuyersAdminBlock(state: DashboardViewState): string {
+  if (!state.hasAdminToken) return '';
+  const pending = (state.adminBuyersState?.buyers ?? []).filter((b) => b.status === 'pending');
+  return `<div class="admin-pending-buyers" style="margin-top:12px;">
+    <h3 style="margin:0 0 6px; font-size:14px;">Pending Buyers (${String(pending.length)})</h3>
+    ${
+      pending.length === 0
+        ? '<p class="stat-sub" style="margin:0;">No pending buyer applications.</p>'
+        : `<div class="table-wrap"><table>
+            <thead><tr><th>Buyer</th><th>Type</th><th>Budget</th><th>Action</th></tr></thead>
+            <tbody>
+              ${pending
+                .map((buyer) => {
+                  const badgeHtml = buyer.badge
+                    ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${escHtml(buyer.badge)}</span>`
+                    : '';
+                  return `<tr>
+                    <td><strong>${escHtml(buyer.name)}</strong><br/><code>${escHtml(buyer.id)}</code></td>
+                    <td>${escHtml(buyer.type)}${badgeHtml}</td>
+                    <td>${escHtml(formatInrPaise(buyer.dailyLimitPaise))}</td>
+                    <td><button type="button" class="approve-buyer-btn" data-approve-buyer-id="${escHtml(buyer.id)}" ${state.adminBusy ? 'disabled' : ''}>Approve</button></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table></div>`
+    }
+  </div>`;
+}
+
 function renderPendingShopsAdminBlock(state: DashboardViewState): string {
   if (!state.hasAdminToken) return '';
   const pending = (state.adminShopsState?.shops ?? []).filter((s) => s.status === 'pending');
@@ -693,12 +860,14 @@ export function renderDashboardHtml(state: DashboardViewState): string {
               </button>
               ${state.adminStatusMessage ? `<span class="status">${escHtml(state.adminStatusMessage)}</span>` : ''}
             </div>
-            ${renderPendingShopsAdminBlock(state)}`
+            ${renderPendingShopsAdminBlock(state)}
+            ${renderPendingBuyersAdminBlock(state)}`
           : ''
       }
     </section>
 
     ${renderListingsSection(state.listingsState)}
+    ${renderClaimsSection(state.claimsState)}
     ${renderBooksSection(state.ledgerState)}
     ${renderDecisionsSection(state.ledgerState)}
     ${renderPaidApiSection(state.quoteProbe)}
@@ -709,6 +878,7 @@ export function renderDashboardHtml(state: DashboardViewState): string {
       <div class="link-list">
         <a class="link-pill" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
         <a class="link-pill" href="/shop">Shop Capture PWA (/shop)</a>
+        <a class="link-pill" href="/buyer">Buyer Portal (/buyer)</a>
         ${topics
           .map(
             (t) =>

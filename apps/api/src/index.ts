@@ -1,4 +1,6 @@
 export * from './agents/market-runner.js';
+export * from './buyers/service.js';
+export * from './claims/service.js';
 export * from './db/idempotency.js';
 export * from './db/migrate.js';
 export * from './db/outbox.js';

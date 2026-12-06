@@ -3,7 +3,16 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
 import type { ResolvedEnsAgentsResult } from '@shelflife/ens';
+import { MirrorNodeClient } from '@shelflife/hedera';
 import type { Pool } from 'pg';
+import {
+  approveBuyer,
+  createPendingBuyer,
+  listAdminBuyers,
+  listPublicBuyers,
+  type CreateBuyerInput,
+} from './buyers/service.js';
+import { ClaimsCoordinator } from './claims/service.js';
 import {
   InventoryError,
   createBatchCapture,
@@ -48,6 +57,8 @@ export interface AppServerOptions {
   getAgents?: (() => Promise<ResolvedEnsAgentsResult>) | undefined;
   adminToken?: string | undefined;
   runMarketCycle?: (() => Promise<Record<string, unknown>>) | undefined;
+  claimsCoordinator?: ClaimsCoordinator | undefined;
+  onClaimsChanged?: (() => Promise<void>) | undefined;
   webDistDir?: string | undefined;
   network?: string | undefined;
   nowMs?: (() => number) | undefined;
@@ -178,6 +189,32 @@ function parseCreateShopBody(body: Record<string, unknown>): CreateShopInput {
   };
 }
 
+function parseCreateBuyerBody(body: Record<string, unknown>): CreateBuyerInput {
+  const rulesObj =
+    typeof body['rules'] === 'object' && body['rules'] !== null && !Array.isArray(body['rules'])
+      ? (body['rules'] as Record<string, unknown>)
+      : {};
+  const catsRaw = rulesObj['categories'] ?? body['categories'];
+  const categories = Array.isArray(catsRaw)
+    ? catsRaw.filter((v): v is string => typeof v === 'string')
+    : undefined;
+  return {
+    name: typeof body['name'] === 'string' ? body['name'] : '',
+    type: typeof body['type'] === 'string' ? body['type'] : 'household',
+    buyerType: typeof body['buyerType'] === 'string' ? body['buyerType'] : 'pilot',
+    hederaAccount: typeof body['hederaAccount'] === 'string' ? body['hederaAccount'] : undefined,
+    rules: {
+      categories,
+      maxPricePerUnitPaise:
+        parseOptionalInt(rulesObj['maxPricePerUnitPaise'] ?? body['maxPricePerUnitPaise']) ?? 0,
+      minQty: parseOptionalInt(rulesObj['minQty'] ?? body['minQty']) ?? 0,
+      maxQty: parseOptionalInt(rulesObj['maxQty'] ?? body['maxQty']),
+      dailyBudgetPaise:
+        parseOptionalInt(rulesObj['dailyBudgetPaise'] ?? body['dailyBudgetPaise']) ?? 0,
+    },
+  };
+}
+
 function parseCreateBatchBody(
   body: Record<string, unknown>,
   sessionShopId: string,
@@ -264,6 +301,16 @@ async function requireShopSession(
 export function createAppServer(options: AppServerOptions): Server {
   const nowFn = options.nowMs ?? (() => Date.now());
   const networkLabel = options.network ?? 'testnet';
+  const claims =
+    options.claimsCoordinator ??
+    new ClaimsCoordinator({
+      writePool: options.writePool,
+      readPool: options.readPool,
+      mirrorNode: new MirrorNodeClient(),
+      network: networkLabel === 'mainnet' ? 'mainnet' : 'testnet',
+      handoffCodeSecret: options.adminToken,
+      nowMs: nowFn,
+    });
 
   return createServer((req, res) => {
     void (async () => {
@@ -361,6 +408,97 @@ export function createAppServer(options: AppServerOptions): Server {
           return;
         }
 
+        if (method === 'GET' && url.pathname === '/buyers') {
+          const result = await listPublicBuyers(options.readPool, nowFn());
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/buyers') {
+          const body = await readJsonBody(req);
+          const buyer = await createPendingBuyer(options.writePool, parseCreateBuyerBody(body));
+          sendJson(res, 201, { buyer });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/admin/buyers') {
+          if (!requireAdminToken(req, options, res)) return;
+          const result = await listAdminBuyers(options.readPool);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        const approveBuyerMatch = /^\/admin\/buyers\/([^/]+)\/approve$/.exec(url.pathname);
+        if (method === 'POST' && approveBuyerMatch) {
+          if (!requireAdminToken(req, options, res)) return;
+          const buyerId = decodeURIComponent(approveBuyerMatch[1] ?? '');
+          const body = await readJsonBody(req);
+          const result = await approveBuyer(options.writePool, buyerId, {
+            approvedBy: typeof body['approvedBy'] === 'string' ? body['approvedBy'] : undefined,
+            hederaAccount:
+              typeof body['hederaAccount'] === 'string' ? body['hederaAccount'] : undefined,
+          });
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/claims') {
+          const result = await claims.listPublicClaims();
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        const buyerOrdersMatch = /^\/buyers\/([^/]+)\/orders$/.exec(url.pathname);
+        if (method === 'GET' && buyerOrdersMatch) {
+          const buyerId = decodeURIComponent(buyerOrdersMatch[1] ?? '');
+          const result = await claims.listBuyerOrders(buyerId);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/shop/claims') {
+          const session = await requireShopSession(req, options.readPool, nowFn(), res);
+          if (!session) return;
+          const result = await claims.listShopClaims(session.shopId);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        const handoffMatch = /^\/orders\/([^/]+)\/handoff$/.exec(url.pathname);
+        if (method === 'POST' && handoffMatch) {
+          const session = await requireShopSession(req, options.readPool, nowFn(), res);
+          if (!session) return;
+          const orderId = decodeURIComponent(handoffMatch[1] ?? '');
+          const body = await readJsonBody(req);
+          const pickupCode = typeof body['pickupCode'] === 'string' ? body['pickupCode'] : '';
+          const buyerConfirmed = body['buyerConfirmed'] === true;
+          const result = await claims.confirmAndReleaseHandoff({
+            orderId,
+            shopId: session.shopId,
+            pickupCode,
+            buyerConfirmed,
+          });
+          await options.onClaimsChanged?.().catch(() => undefined);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/admin/claims/run-tick') {
+          if (!requireAdminToken(req, options, res)) return;
+          const result = await claims.processAutoClaims({ trigger: 'manual_admin_tick' });
+          await options.onClaimsChanged?.().catch(() => undefined);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/admin/claims/refund-expired') {
+          if (!requireAdminToken(req, options, res)) return;
+          const refunded = await claims.refundExpiredClaims();
+          await options.onClaimsChanged?.().catch(() => undefined);
+          sendJson(res, 200, { refunded }, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
         if (method === 'GET' && url.pathname === '/products/lookup') {
           const gtin = url.searchParams.get('gtin') ?? '';
           const product = await lookupProductByGtin(options.readPool, gtin);
@@ -381,6 +519,12 @@ export function createAppServer(options: AppServerOptions): Server {
           }
           const batch = await createBatchCapture(options.writePool, input, nowFn());
           sendJson(res, 201, { batch });
+          if (options.claimsCoordinator) {
+            void options.claimsCoordinator
+              .processAutoClaims({ trigger: 'listing_created' })
+              .then(() => options.onClaimsChanged?.())
+              .catch(() => undefined);
+          }
           return;
         }
 
