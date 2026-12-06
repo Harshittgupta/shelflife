@@ -288,5 +288,86 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
     });
     expect(withToken).toContain('id="admin-run-cycle-btn"');
     expect(withToken).toContain('Cycle result: no action');
+    expect(withToken).toContain('Pending Shops (0)');
+  });
+
+  it('hides Live Listings when empty and renders badge + pending approvals cleanly', () => {
+    const base: DashboardViewState = {
+      ledgerState: { status: 'loading' },
+      agentsState: { status: 'loading' },
+      listingsState: {
+        status: 'ready',
+        data: { listings: [], pilotListingCount: 0, teamDemoListingCount: 0 },
+      },
+      quoteProbe: { status: 'loading', probeUrl: 'https://example.test/quote', accepts: [] },
+      hasAdminToken: false,
+      adminBusy: false,
+      adminStatusMessage: '',
+    };
+
+    expect(renderDashboardHtml(base)).not.toContain('Live Listings');
+    expect(renderDashboardHtml(base)).not.toContain('Pending Shops');
+
+    const withListingsAndAdmin = renderDashboardHtml({
+      ...base,
+      hasAdminToken: true,
+      listingsState: {
+        status: 'ready',
+        data: {
+          pilotListingCount: 0,
+          teamDemoListingCount: 1,
+          listings: [
+            {
+              id: 'list-1',
+              batchId: 'batch-1',
+              shopId: 'shop-demo',
+              shopName: 'Team Demo Kirana',
+              shopType: 'team_demo',
+              badge: 'Team demo shop',
+              productName: 'Parle-G Gold 200g',
+              category: 'biscuits',
+              gtin: '8901719125416',
+              qty: 6,
+              dateType: 'best_before',
+              expiryDate: '2026-12-10',
+              listPricePaise: 4000,
+              currentPricePaise: 3200,
+              floorPaise: 1500,
+              nextPriceDropAtIst: '2026-12-06T16:00:00+05:30',
+              delistAtIst: '2026-12-09T23:59:59+05:30',
+              pickupDeadlineIst: '2026-12-10T11:59:59+05:30',
+              photoUrl: '/batches/batch-1/photo',
+            },
+          ],
+        },
+      },
+      adminShopsState: {
+        pilotCount: 0,
+        teamDemoCount: 1,
+        shops: [
+          {
+            id: 'shop-pending-1',
+            name: 'Ramesh General Store',
+            shopType: 'pilot',
+            badge: null,
+            status: 'pending',
+            fssaiStatus: 'submitted',
+            coldChainApproved: false,
+            approvedBy: null,
+            approvedAt: null,
+            createdAt: '2026-12-06T09:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    expect(withListingsAndAdmin).toContain('Live Listings');
+    expect(withListingsAndAdmin).toContain('Pilot listings: <strong>0</strong>');
+    expect(withListingsAndAdmin).toContain('Team demo shop');
+    expect(withListingsAndAdmin).toContain('Parle-G Gold 200g');
+    expect(withListingsAndAdmin).toContain('₹32.00');
+    expect(withListingsAndAdmin).toContain('Pending Shops (1)');
+    expect(withListingsAndAdmin).toContain('Ramesh General Store');
+    expect(withListingsAndAdmin).toContain('data-approve-shop-id="shop-pending-1"');
   });
 });

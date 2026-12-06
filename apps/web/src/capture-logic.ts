@@ -1,4 +1,21 @@
 export type DateType = 'use_by' | 'best_before';
+export type ShopType = 'pilot' | 'team_demo';
+
+export interface ShopOption {
+  id: string;
+  name: string;
+  ensLabel: string | null;
+  shopType: ShopType;
+  badge: string | null;
+  status: string;
+  coldChainApproved: boolean;
+}
+
+export interface ShopSessionState {
+  token: string;
+  expiresAt: string;
+  shop: ShopOption;
+}
 
 export interface CaptureDraft {
   shopId: string;
@@ -8,9 +25,31 @@ export interface CaptureDraft {
   expiryDate: string;
   dateType: DateType;
   qty: number;
+  listPricePaise: number;
   photoBase64: string;
   capturedBy: string;
   confirmed: boolean;
+}
+
+export interface SavedBatchResult {
+  id: string;
+  listing?: {
+    id: string;
+    currentPricePaise: number;
+    delistAtIst: string;
+    nextPriceDropAtIst: string;
+  } | null;
+}
+
+export interface ShopRegistrationInput {
+  shopName: string;
+  shopType: ShopType;
+  fssaiLicence: string;
+  upiId: string;
+  coldChainApproved: boolean;
+  minFloorPaise: number;
+  defaultStartDiscountBps: number;
+  excludedCategories: string[];
 }
 
 const MONTHS: Record<string, number> = {
@@ -89,6 +128,7 @@ export function createEmptyCaptureDraft(shopId = '', capturedBy = ''): CaptureDr
     expiryDate: '',
     dateType: 'best_before',
     qty: 1,
+    listPricePaise: 0,
     photoBase64: '',
     capturedBy,
     confirmed: false,
@@ -111,6 +151,9 @@ export function validateCaptureDraft(draft: CaptureDraft): string | null {
   if (!Number.isSafeInteger(draft.qty) || draft.qty <= 0) {
     return 'Quantity must be at least 1.';
   }
+  if (!Number.isSafeInteger(draft.listPricePaise) || draft.listPricePaise <= 0) {
+    return 'Enter a valid MRP / list price in rupees.';
+  }
   if (!draft.photoBase64.trim()) {
     return 'A packet photo is required as evidence.';
   }
@@ -118,14 +161,18 @@ export function validateCaptureDraft(draft: CaptureDraft): string | null {
 }
 
 /**
- * Submit a confirmed batch capture to `POST /batches` (§4.1).
- * Never sends a request if `draft.confirmed !== true`.
+ * Submit a confirmed batch capture to `POST /batches` (§4.1, §4.10).
+ * Requires a valid shop session bearer token and `draft.confirmed === true`.
  */
 export async function submitBatchCapture(
   draft: CaptureDraft,
   apiBaseUrl: string,
+  authToken: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ id: string }> {
+): Promise<SavedBatchResult> {
+  if (!authToken.trim()) {
+    throw new Error('Log in with your shop PIN before saving batches.');
+  }
   const err = validateCaptureDraft(draft);
   if (err !== null) {
     throw new Error(err);
@@ -134,7 +181,10 @@ export async function submitBatchCapture(
   const base = apiBaseUrl.replace(/\/+$/, '');
   const res = await fetchImpl(`${base}/batches`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authToken.trim()}`,
+    },
     body: JSON.stringify({
       shopId: draft.shopId.trim(),
       gtin: draft.gtin.trim() || undefined,
@@ -143,15 +193,71 @@ export async function submitBatchCapture(
       expiryDate: draft.expiryDate,
       dateType: draft.dateType,
       qty: draft.qty,
+      listPricePaise: draft.listPricePaise,
       photoBase64: draft.photoBase64,
       capturedBy: draft.capturedBy.trim(),
       confirmed: true,
     }),
   });
 
-  const data = (await res.json()) as { batch?: { id: string }; error?: string };
+  const data = (await res.json()) as { batch?: SavedBatchResult; error?: string };
   if (!res.ok || !data.batch) {
     throw new Error(data.error ?? `Save failed (HTTP ${String(res.status)})`);
   }
   return data.batch;
+}
+
+/** Register a pending shop via `POST /shops` (§4.10). */
+export async function registerPendingShop(
+  input: ShopRegistrationInput,
+  apiBaseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ShopOption> {
+  const base = apiBaseUrl.replace(/\/+$/, '');
+  const res = await fetchImpl(`${base}/shops`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      shopName: input.shopName.trim(),
+      shopType: input.shopType,
+      fssaiLicence:
+        input.shopType === 'team_demo' ? 'none (team demo shop)' : input.fssaiLicence.trim(),
+      upiId: input.upiId.trim(),
+      coldChainApproved: input.coldChainApproved,
+      floorPolicy: {
+        minFloorPaise: input.minFloorPaise,
+        defaultFloorPaise: input.minFloorPaise,
+        defaultStartDiscountBps: input.defaultStartDiscountBps,
+      },
+      excludedCategories: input.excludedCategories,
+    }),
+  });
+  const data = (await res.json()) as { shop?: ShopOption; error?: string };
+  if (!res.ok || !data.shop) {
+    throw new Error(data.error ?? `Registration failed (HTTP ${String(res.status)})`);
+  }
+  return data.shop;
+}
+
+/** Exchange an approved shop's ID and 6-digit PIN for a short-lived session token (§4.10). */
+export async function loginShop(
+  shopId: string,
+  pin: string,
+  apiBaseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ShopSessionState> {
+  if (!shopId.trim() || !pin.trim()) {
+    throw new Error('Select a shop and enter its 6-digit PIN.');
+  }
+  const base = apiBaseUrl.replace(/\/+$/, '');
+  const res = await fetchImpl(`${base}/shops/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ shopId: shopId.trim(), pin: pin.trim() }),
+  });
+  const data = (await res.json()) as Partial<ShopSessionState> & { error?: string };
+  if (!res.ok || !data.token || !data.shop || !data.expiresAt) {
+    throw new Error(data.error ?? `Login failed (HTTP ${String(res.status)})`);
+  }
+  return { token: data.token, expiresAt: data.expiresAt, shop: data.shop };
 }

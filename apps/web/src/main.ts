@@ -1,15 +1,23 @@
 import './styles.css';
 import {
   createEmptyCaptureDraft,
+  loginShop,
+  registerPendingShop,
   submitBatchCapture,
   type CaptureDraft,
   type DateType,
+  type ShopOption,
+  type ShopSessionState,
+  type ShopType,
 } from './capture-logic.js';
 import { ocrPacketDate, resizePacketPhoto } from './photo.js';
 
-interface ShopOption {
+interface BatchListingItem {
   id: string;
-  ensLabel: string | null;
+  currentPricePaise: number;
+  listPricePaise: number;
+  nextPriceDropAtIst: string;
+  delistAtIst: string;
   status: string;
 }
 
@@ -22,12 +30,14 @@ interface BatchItem {
   dateType: DateType;
   qty: number;
   photoUrl: string;
+  listing: BatchListingItem | null;
 }
 
 interface BarcodeDetectorLike {
   detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
 }
 
+const SESSION_STORAGE_KEY = 'shelflife.shopSession';
 const API_BASE =
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.['VITE_API_URL'] ??
   '';
@@ -38,6 +48,38 @@ function esc(value: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatInr(paise: number): string {
+  return `₹${(paise / 100).toFixed(2)}`;
+}
+
+function readStoredSession(): ShopSessionState | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ShopSessionState>;
+    if (!parsed.token || !parsed.shop?.id || !parsed.expiresAt) return null;
+    if (Date.parse(parsed.expiresAt) <= Date.now()) {
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      return null;
+    }
+    return parsed as ShopSessionState;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredSession(session: ShopSessionState | null): void {
+  try {
+    if (!session) {
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 async function detectBarcodeFromBlob(blob: Blob): Promise<string | null> {
@@ -71,9 +113,25 @@ function initApp(): void {
     void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
   }
 
+  let session: ShopSessionState | null = readStoredSession();
   let shops: ShopOption[] = [];
   let batches: BatchItem[] = [];
-  let draft: CaptureDraft = createEmptyCaptureDraft();
+  let draft: CaptureDraft = createEmptyCaptureDraft(session?.shop.id ?? '', '');
+  let listPriceInrText = '';
+  let authView: 'login' | 'register' = 'login';
+  let loginShopId = session?.shop.id ?? '';
+  let loginPin = '';
+
+  let regName = '';
+  let regShopType: ShopType = 'pilot';
+  let regFssai = '';
+  let regUpi = '';
+  let regMinFloorInr = '10';
+  let regDiscountPct = '20';
+  let regColdChain = false;
+  let regExcluded = '';
+  let registrationNotice = '';
+
   let mode: 'scan' | 'manual' = 'scan';
   let statusText = 'Scan barcode + photo or switch to manual entry.';
   let errorText = '';
@@ -82,6 +140,15 @@ function initApp(): void {
   let busy = false;
 
   const apiUrl = (path: string): string => `${API_BASE.replace(/\/+$/, '')}${path}`;
+
+  function clearSession(reason?: string): void {
+    session = null;
+    saveStoredSession(null);
+    batches = [];
+    if (reason) {
+      errorText = reason;
+    }
+  }
 
   async function lookupProduct(gtin: string): Promise<void> {
     if (!gtin.trim()) return;
@@ -108,13 +175,20 @@ function initApp(): void {
     render();
   }
 
-  async function loadBatches(shopId: string): Promise<void> {
-    if (!shopId) {
+  async function loadBatches(): Promise<void> {
+    if (!session) {
       batches = [];
       return;
     }
     try {
-      const res = await fetch(apiUrl(`/batches?shopId=${encodeURIComponent(shopId)}`));
+      const res = await fetch(apiUrl(`/batches?shopId=${encodeURIComponent(session.shop.id)}`), {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      if (res.status === 401) {
+        clearSession('Session expired. Please log in again with your shop PIN.');
+        render();
+        return;
+      }
       const data = (await res.json()) as { batches?: BatchItem[] };
       batches = data.batches ?? [];
     } catch {
@@ -128,9 +202,8 @@ function initApp(): void {
       const res = await fetch(apiUrl('/shops'));
       const data = (await res.json()) as { shops?: ShopOption[] };
       shops = data.shops ?? [];
-      if (!draft.shopId && shops[0]) {
-        draft.shopId = shops[0].id;
-        await loadBatches(draft.shopId);
+      if (!loginShopId && shops[0]) {
+        loginShopId = shops[0].id;
       }
     } catch {
       shops = [];
@@ -138,121 +211,341 @@ function initApp(): void {
     render();
   }
 
-  function render(): void {
+  function renderUnauthenticated(): string {
     const shopOptionsHtml =
       shops.length === 0
-        ? '<option value="">No active shops approved yet</option>'
+        ? '<option value="">No approved active shops yet — register below</option>'
         : shops
             .map(
               (s) =>
-                `<option value="${esc(s.id)}" ${s.id === draft.shopId ? 'selected' : ''}>${esc(
-                  s.ensLabel ?? s.id,
-                )}</option>`,
+                `<option value="${esc(s.id)}" ${s.id === loginShopId ? 'selected' : ''}>${esc(
+                  s.name,
+                )}${s.badge ? ` (${esc(s.badge)})` : ''}</option>`,
             )
             .join('');
 
+    return `
+      <section class="card">
+        <div class="row">
+          <button type="button" id="tab-login" class="${authView === 'login' ? '' : 'secondary'}">Shop Login (PIN)</button>
+          <button type="button" id="tab-register" class="${authView === 'register' ? '' : 'secondary'}">Onboard New Shop</button>
+        </div>
+
+        ${
+          authView === 'login'
+            ? `
+          <label for="loginShopSelect">Approved Shop</label>
+          <select id="loginShopSelect">${shopOptionsHtml}</select>
+
+          <label for="loginShopIdInput">Or enter Shop ID directly</label>
+          <input id="loginShopIdInput" value="${esc(loginShopId)}" placeholder="UUID from approval" />
+
+          <label for="loginPin">6-digit Shop PIN</label>
+          <input id="loginPin" type="password" inputmode="numeric" maxlength="6" value="${esc(loginPin)}" placeholder="123456" />
+
+          <div style="margin-top:14px;">
+            <button type="button" id="login-btn" ${busy ? 'disabled' : ''}>Log In to Capture Stock</button>
+          </div>
+          <p class="status">Admin approves pending shops on the <a href="/">dashboard</a> and issues a one-time PIN.</p>
+        `
+            : `
+          <label for="regName">Shop Name</label>
+          <input id="regName" value="${esc(regName)}" placeholder="e.g. Lakshmi Kirana Store" />
+
+          <label for="regShopType">Shop Type</label>
+          <select id="regShopType">
+            <option value="pilot" ${regShopType === 'pilot' ? 'selected' : ''}>Pilot kirana shop</option>
+            <option value="team_demo" ${regShopType === 'team_demo' ? 'selected' : ''}>Team demo shop (excluded from pilot counts)</option>
+          </select>
+
+          <label for="regFssai">FSSAI Licence Number</label>
+          <input
+            id="regFssai"
+            value="${esc(regShopType === 'team_demo' ? 'none (team demo shop)' : regFssai)}"
+            ${regShopType === 'team_demo' ? 'disabled' : ''}
+            placeholder="14-digit FSSAI registration or licence number"
+          />
+
+          <label for="regUpi">Settlement UPI ID (private — never published on-chain or public listings)</label>
+          <input id="regUpi" value="${esc(regUpi)}" placeholder="shopname@bank" />
+
+          <div class="row">
+            <div>
+              <label for="regMinFloorInr">Minimum Floor Price (₹)</label>
+              <input id="regMinFloorInr" type="number" min="1" step="1" value="${esc(regMinFloorInr)}" />
+            </div>
+            <div>
+              <label for="regDiscountPct">Starting Discount (%)</label>
+              <input id="regDiscountPct" type="number" min="10" max="70" step="1" value="${esc(regDiscountPct)}" />
+            </div>
+          </div>
+
+          <label for="regExcluded">Excluded Categories (optional, comma-separated)</label>
+          <input id="regExcluded" value="${esc(regExcluded)}" placeholder="e.g. bakery, condiments" />
+
+          <label class="check-row">
+            <input id="regColdChain" type="checkbox" ${regColdChain ? 'checked' : ''} />
+            <span>Shop has verified cold-chain refrigeration (required for dairy/frozen categories).</span>
+          </label>
+
+          <div style="margin-top:14px;">
+            <button type="button" id="register-btn" ${busy ? 'disabled' : ''}>Submit Shop Application</button>
+          </div>
+          ${registrationNotice ? `<p class="status">${esc(registrationNotice)}</p>` : ''}
+        `
+        }
+        ${errorText ? `<p class="status error">${esc(errorText)}</p>` : ''}
+      </section>
+    `;
+  }
+
+  function renderAuthenticated(activeSession: ShopSessionState): string {
     const batchesHtml =
       batches.length === 0
         ? '<p class="status">No batches captured yet for this shop.</p>'
         : batches
-            .map(
-              (b) => `
-            <div style="border-top:1px solid #e6ece8; padding-top:10px; margin-top:10px;">
-              <strong>${esc(b.productName)}</strong> (${esc(b.category)}) — Qty ${String(b.qty)}<br/>
-              <small>${esc(b.dateType)}: ${esc(b.expiryDate)} ${b.gtin ? `· GTIN ${esc(b.gtin)}` : ''}</small><br/>
-              <img class="preview" src="${esc(apiUrl(b.photoUrl))}" alt="Packet evidence" />
-            </div>`,
-            )
+            .map((b) => {
+              const listingLine = b.listing
+                ? `<div class="status" style="margin-top:4px;">Live at <strong>${formatInr(
+                    b.listing.currentPricePaise,
+                  )}</strong> (MRP ${formatInr(b.listing.listPricePaise)}) · Next drop ${esc(
+                    b.listing.nextPriceDropAtIst,
+                  )} · Delists ${esc(b.listing.delistAtIst)}</div>`
+                : '<div class="status" style="margin-top:4px;">No active listing</div>';
+              return `
+                <div style="border-top:1px solid #e6ece8; padding-top:10px; margin-top:10px;">
+                  <strong>${esc(b.productName)}</strong> (${esc(b.category)}) — Qty ${String(b.qty)}<br/>
+                  <small>${esc(b.dateType)}: ${esc(b.expiryDate)} ${b.gtin ? `· GTIN ${esc(b.gtin)}` : ''}</small>
+                  ${listingLine}
+                  <img class="preview" src="${esc(apiUrl(b.photoUrl))}" alt="Packet evidence" />
+                </div>`;
+            })
             .join('');
 
+    return `
+      <section class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div>
+            <strong>${esc(activeSession.shop.name)}</strong>
+            ${
+              activeSession.shop.badge
+                ? `<span class="badge" style="margin-left:6px; background:#fff4db; color:#7a4f00;">${esc(
+                    activeSession.shop.badge,
+                  )}</span>`
+                : ''
+            }
+            <div class="status" style="margin:2px 0 0;">Shop ID: <code>${esc(activeSession.shop.id)}</code></div>
+          </div>
+          <button type="button" id="logout-btn" class="secondary" style="width:auto; padding:8px 12px;">Log Out</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <button type="button" id="mode-scan" class="${mode === 'scan' ? '' : 'secondary'}">Packet Scan</button>
+          <button type="button" id="mode-manual" class="${mode === 'manual' ? '' : 'secondary'}">Manual Entry</button>
+        </div>
+
+        <label for="capturedBy">Captured By (Owner / Staff)</label>
+        <input id="capturedBy" value="${esc(draft.capturedBy)}" placeholder="e.g. Ramesh" />
+
+        ${
+          mode === 'scan'
+            ? `
+          <label for="gtin">Barcode (GTIN)</label>
+          <div class="row">
+            <input id="gtin" value="${esc(draft.gtin)}" placeholder="Scan or type EAN-13" />
+            <button type="button" id="lookup-btn" class="secondary">Lookup Barcode</button>
+          </div>
+        `
+            : ''
+        }
+
+        <label for="photoInput">Packet Photo Evidence ${photoBytesLabel ? `(${esc(photoBytesLabel)})` : ''}</label>
+        <input id="photoInput" type="file" accept="image/*" capture="environment" />
+
+        <label for="productName">Product Name</label>
+        <input id="productName" value="${esc(draft.productName)}" ${productFoundInDb ? 'readonly' : ''} placeholder="e.g. Parle-G Gold 200g" />
+
+        <label for="category">Category</label>
+        <input id="category" value="${esc(draft.category)}" ${productFoundInDb ? 'readonly' : ''} placeholder="e.g. biscuits, snacks, dairy" />
+
+        <div class="row">
+          <div>
+            <label for="expiryDate">Printed Expiry Date (YYYY-MM-DD)</label>
+            <input id="expiryDate" type="date" value="${esc(draft.expiryDate)}" />
+          </div>
+          <div>
+            <label for="dateType">Printed Date Type</label>
+            <select id="dateType">
+              <option value="best_before" ${draft.dateType === 'best_before' ? 'selected' : ''}>Best Before</option>
+              <option value="use_by" ${draft.dateType === 'use_by' ? 'selected' : ''}>Use By</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label for="listPriceInr">MRP / List Price (₹)</label>
+            <input id="listPriceInr" type="number" min="1" step="0.5" value="${esc(listPriceInrText)}" placeholder="e.g. 40" />
+          </div>
+          <div>
+            <label for="qty">Quantity</label>
+            <input id="qty" type="number" min="1" step="1" value="${String(draft.qty)}" />
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input id="confirmed" type="checkbox" ${draft.confirmed ? 'checked' : ''} />
+          <span>I visually verified the printed date on the packet.</span>
+        </label>
+
+        <div style="margin-top:14px;">
+          <button type="button" id="save-btn" ${busy ? 'disabled' : ''}>Confirm, Check Policy &amp; List</button>
+        </div>
+
+        <p class="status">${esc(statusText)}</p>
+        ${errorText ? `<p class="status error">${esc(errorText)}</p>` : ''}
+      </section>
+
+      <section class="card">
+        <h2 style="margin:0 0 8px; font-size:16px;">Your Shop's Batches &amp; Listings</h2>
+        ${batchesHtml}
+      </section>
+    `;
+  }
+
+  function render(): void {
     root.innerHTML = `
       <main class="shell">
-        <span class="badge">Hedera testnet · Sepolia testnet</span>
-        <h1 style="margin:8px 0 4px;">ShelfLife Shop Capture</h1>
-        <p class="status" style="margin-top:0;">Capture near-expiry packets with photo evidence. Owner must confirm date before saving.</p>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="badge">Hedera testnet · Sepolia testnet</span>
+          <a href="/" style="font-size:13px; color:#1f6f43;">Public Dashboard →</a>
+        </div>
+        <h1 style="margin:8px 0 4px;">ShelfLife Shop Portal</h1>
+        <p class="status" style="margin-top:0;">Onboard your kirana shop, sign in with your PIN, and list near-expiry stock with policy &amp; price-curve verification.</p>
 
-        <section class="card">
-          <div class="row">
-            <button type="button" id="mode-scan" class="${mode === 'scan' ? '' : 'secondary'}">Packet Scan</button>
-            <button type="button" id="mode-manual" class="${mode === 'manual' ? '' : 'secondary'}">Manual Entry</button>
-          </div>
-
-          <label for="shopId">Active Shop</label>
-          <select id="shopId">${shopOptionsHtml}</select>
-
-          <label for="capturedBy">Captured By (Owner / Staff)</label>
-          <input id="capturedBy" value="${esc(draft.capturedBy)}" placeholder="e.g. Ramesh" />
-
-          ${
-            mode === 'scan'
-              ? `
-            <label for="gtin">Barcode (GTIN)</label>
-            <div class="row">
-              <input id="gtin" value="${esc(draft.gtin)}" placeholder="Scan or type barcode" />
-              <button type="button" id="lookup-btn" class="secondary" style="max-width:110px;">Lookup</button>
-            </div>`
-              : `<label for="gtin">Barcode (optional in manual fallback)</label>
-                 <input id="gtin" value="${esc(draft.gtin)}" placeholder="Optional GTIN" />`
-          }
-
-          <label for="photoInput">${
-            mode === 'scan'
-              ? 'Packet Photo (barcode + printed date)'
-              : 'Packet Photo (required evidence)'
-          }</label>
-          <input id="photoInput" type="file" accept="image/*" capture="environment" />
-          ${
-            draft.photoBase64
-              ? `<img class="preview" src="data:image/jpeg;base64,${draft.photoBase64}" alt="Captured packet" />
-                 <div class="status">Resized photo: ${esc(photoBytesLabel)}</div>`
-              : ''
-          }
-
-          <label for="productName">Product Name ${productFoundInDb ? '(matched)' : ''}</label>
-          <input id="productName" value="${esc(draft.productName)}" placeholder="e.g. Amul Gold Milk 500ml" />
-
-          <label for="category">Category</label>
-          <input id="category" value="${esc(draft.category)}" placeholder="e.g. bakery, dairy, snacks" />
-
-          <div class="row">
-            <div>
-              <label for="expiryDate">Printed Expiry Date (Editable)</label>
-              <input id="expiryDate" type="date" value="${esc(draft.expiryDate)}" />
-            </div>
-            <div>
-              <label for="dateType">Date Type</label>
-              <select id="dateType">
-                <option value="best_before" ${draft.dateType === 'best_before' ? 'selected' : ''}>Best Before</option>
-                <option value="use_by" ${draft.dateType === 'use_by' ? 'selected' : ''}>Use By</option>
-              </select>
-            </div>
-          </div>
-
-          <label for="qty">Quantity</label>
-          <input id="qty" type="number" min="1" step="1" value="${String(draft.qty)}" />
-
-          <label class="check-row">
-            <input id="confirmed" type="checkbox" ${draft.confirmed ? 'checked' : ''} />
-            <span>I visually verified the printed date on the packet.</span>
-          </label>
-
-          <div style="margin-top:14px;">
-            <button type="button" id="save-btn" ${busy ? 'disabled' : ''}>Confirm &amp; Save Batch</button>
-          </div>
-
-          <p class="status">${esc(statusText)}</p>
-          ${errorText ? `<p class="status error">${esc(errorText)}</p>` : ''}
-        </section>
-
-        <section class="card">
-          <h2 style="margin:0 0 8px; font-size:16px;">Captured Batches</h2>
-          ${batchesHtml}
-        </section>
+        ${session ? renderAuthenticated(session) : renderUnauthenticated()}
 
         <p class="footer">Prototype only — not a certified food-safety system. No personal data on-chain.</p>
       </main>
     `;
 
+    if (!session) {
+      root.querySelector('#tab-login')?.addEventListener('click', () => {
+        authView = 'login';
+        errorText = '';
+        render();
+      });
+      root.querySelector('#tab-register')?.addEventListener('click', () => {
+        authView = 'register';
+        errorText = '';
+        render();
+      });
+      root.querySelector<HTMLSelectElement>('#loginShopSelect')?.addEventListener('change', (e) => {
+        loginShopId = (e.target as HTMLSelectElement).value;
+        render();
+      });
+      root.querySelector<HTMLInputElement>('#loginShopIdInput')?.addEventListener('input', (e) => {
+        loginShopId = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLInputElement>('#loginPin')?.addEventListener('input', (e) => {
+        loginPin = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector('#login-btn')?.addEventListener('click', () => {
+        void (async () => {
+          busy = true;
+          errorText = '';
+          render();
+          try {
+            const nextSession = await loginShop(loginShopId, loginPin, API_BASE);
+            session = nextSession;
+            saveStoredSession(nextSession);
+            loginPin = '';
+            draft = createEmptyCaptureDraft(nextSession.shop.id, draft.capturedBy);
+            statusText = `Signed in to ${nextSession.shop.name}. Ready to capture stock.`;
+            await loadBatches();
+          } catch (err: unknown) {
+            errorText = err instanceof Error ? err.message : 'Login failed';
+          } finally {
+            busy = false;
+            render();
+          }
+        })();
+      });
+
+      root.querySelector<HTMLInputElement>('#regName')?.addEventListener('input', (e) => {
+        regName = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLSelectElement>('#regShopType')?.addEventListener('change', (e) => {
+        regShopType = (e.target as HTMLSelectElement).value as ShopType;
+        render();
+      });
+      root.querySelector<HTMLInputElement>('#regFssai')?.addEventListener('input', (e) => {
+        regFssai = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLInputElement>('#regUpi')?.addEventListener('input', (e) => {
+        regUpi = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLInputElement>('#regMinFloorInr')?.addEventListener('input', (e) => {
+        regMinFloorInr = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLInputElement>('#regDiscountPct')?.addEventListener('input', (e) => {
+        regDiscountPct = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLInputElement>('#regExcluded')?.addEventListener('input', (e) => {
+        regExcluded = (e.target as HTMLInputElement).value;
+      });
+      root.querySelector<HTMLInputElement>('#regColdChain')?.addEventListener('change', (e) => {
+        regColdChain = (e.target as HTMLInputElement).checked;
+      });
+      root.querySelector('#register-btn')?.addEventListener('click', () => {
+        void (async () => {
+          busy = true;
+          errorText = '';
+          registrationNotice = '';
+          render();
+          try {
+            const minFloorPaise = Math.max(100, Math.round(Number(regMinFloorInr || '10') * 100));
+            const discountBps = Math.max(1000, Math.round(Number(regDiscountPct || '20') * 100));
+            const created = await registerPendingShop(
+              {
+                shopName: regName,
+                shopType: regShopType,
+                fssaiLicence: regFssai,
+                upiId: regUpi,
+                coldChainApproved: regColdChain,
+                minFloorPaise,
+                defaultStartDiscountBps: discountBps,
+                excludedCategories: regExcluded
+                  .split(',')
+                  .map((s) => s.trim().toLowerCase())
+                  .filter(Boolean),
+              },
+              API_BASE,
+            );
+            loginShopId = created.id;
+            registrationNotice = `Application submitted (status: ${created.status}, Shop ID: ${created.id}). Ask the operator to approve it on the Dashboard (/) and share your one-time PIN.`;
+            regName = '';
+            regFssai = '';
+            regUpi = '';
+            regExcluded = '';
+          } catch (err: unknown) {
+            errorText = err instanceof Error ? err.message : 'Shop registration failed';
+          } finally {
+            busy = false;
+            render();
+          }
+        })();
+      });
+      return;
+    }
+
+    root.querySelector('#logout-btn')?.addEventListener('click', () => {
+      clearSession();
+      statusText = 'Signed out.';
+      render();
+    });
     root.querySelector('#mode-scan')?.addEventListener('click', () => {
       mode = 'scan';
       render();
@@ -262,10 +555,6 @@ function initApp(): void {
       render();
     });
 
-    root.querySelector<HTMLSelectElement>('#shopId')?.addEventListener('change', (e) => {
-      draft.shopId = (e.target as HTMLSelectElement).value;
-      void loadBatches(draft.shopId);
-    });
     root.querySelector<HTMLInputElement>('#capturedBy')?.addEventListener('input', (e) => {
       draft.capturedBy = (e.target as HTMLInputElement).value;
     });
@@ -287,6 +576,11 @@ function initApp(): void {
     });
     root.querySelector<HTMLSelectElement>('#dateType')?.addEventListener('change', (e) => {
       draft.dateType = (e.target as HTMLSelectElement).value as DateType;
+    });
+    root.querySelector<HTMLInputElement>('#listPriceInr')?.addEventListener('input', (e) => {
+      listPriceInrText = (e.target as HTMLInputElement).value;
+      const num = Number(listPriceInrText);
+      draft.listPricePaise = Number.isFinite(num) && num > 0 ? Math.round(num * 100) : 0;
     });
     root.querySelector<HTMLInputElement>('#qty')?.addEventListener('input', (e) => {
       draft.qty = Number((e.target as HTMLInputElement).value);
@@ -337,19 +631,23 @@ function initApp(): void {
     });
 
     root.querySelector('#save-btn')?.addEventListener('click', () => {
+      if (!session) return;
+      const activeSession = session;
       void (async () => {
         busy = true;
         errorText = '';
         render();
         try {
-          const saved = await submitBatchCapture(draft, API_BASE);
-          statusText = `Saved batch ${saved.id}`;
-          const keepShop = draft.shopId;
-          const keepBy = draft.capturedBy;
-          draft = createEmptyCaptureDraft(keepShop, keepBy);
+          draft.shopId = activeSession.shop.id;
+          const saved = await submitBatchCapture(draft, API_BASE, activeSession.token);
+          statusText = saved.listing
+            ? `Saved batch ${saved.id} & listed live at ${formatInr(saved.listing.currentPricePaise)} (delists ${saved.listing.delistAtIst}).`
+            : `Saved batch ${saved.id}.`;
+          draft = createEmptyCaptureDraft(activeSession.shop.id, draft.capturedBy);
+          listPriceInrText = '';
           photoBytesLabel = '';
           productFoundInDb = false;
-          await loadBatches(keepShop);
+          await loadBatches();
         } catch (err: unknown) {
           errorText = err instanceof Error ? err.message : 'Failed to save batch';
         } finally {
@@ -362,6 +660,9 @@ function initApp(): void {
 
   render();
   void loadShops();
+  if (session) {
+    void loadBatches();
+  }
 }
 
 initApp();

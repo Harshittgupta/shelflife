@@ -10,10 +10,21 @@ import {
   getBatchPhotoBytes,
   getLedgerPayloadByHash,
   listActiveShops,
+  listPublicListings,
   listShopBatches,
   lookupProductByGtin,
   type CreateBatchInput,
 } from './inventory/service.js';
+import {
+  approveShop,
+  createPendingShop,
+  listAdminShops,
+  loginShopWithPin,
+  verifyShopSession,
+  type CreateShopInput,
+  type ShopFloorPolicyConfig,
+  type ShopSession,
+} from './shops/service.js';
 import type { X402Service } from './x402/service.js';
 
 const MAX_JSON_BODY_BYTES = 700_000;
@@ -116,15 +127,75 @@ function tryServeStatic(res: ServerResponse, webDistDir: string, pathname: strin
   return true;
 }
 
-function parseCreateBatchBody(body: Record<string, unknown>): CreateBatchInput {
+function parseOptionalInt(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function parseFloorPolicyInput(raw: unknown): Partial<ShopFloorPolicyConfig> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const policy: Partial<ShopFloorPolicyConfig> = {};
+  const fields = [
+    'minFloorPaise',
+    'minStartDiscountBps',
+    'maxStartDiscountBps',
+    'minSteepness',
+    'maxSteepness',
+    'defaultStartDiscountBps',
+    'defaultSteepness',
+    'defaultFloorPaise',
+  ] as const;
+  for (const field of fields) {
+    const num = parseOptionalInt(obj[field]);
+    if (num !== undefined) policy[field] = num;
+  }
+  if (Array.isArray(obj['excludedCategories'])) {
+    policy.excludedCategories = obj['excludedCategories'].filter(
+      (v): v is string => typeof v === 'string',
+    );
+  }
+  return policy;
+}
+
+function parseCreateShopBody(body: Record<string, unknown>): CreateShopInput {
+  const excludedCategories = Array.isArray(body['excludedCategories'])
+    ? body['excludedCategories'].filter((v): v is string => typeof v === 'string')
+    : undefined;
   return {
-    shopId: typeof body['shopId'] === 'string' ? body['shopId'] : '',
+    shopName: typeof body['shopName'] === 'string' ? body['shopName'] : '',
+    shopType: typeof body['shopType'] === 'string' ? body['shopType'] : 'pilot',
+    fssaiLicence: typeof body['fssaiLicence'] === 'string' ? body['fssaiLicence'] : '',
+    upiId: typeof body['upiId'] === 'string' ? body['upiId'] : '',
+    coldChainApproved: body['coldChainApproved'] === true,
+    hederaAccount: typeof body['hederaAccount'] === 'string' ? body['hederaAccount'] : undefined,
+    floorPolicy: parseFloorPolicyInput(body['floorPolicy']),
+    excludedCategories,
+  };
+}
+
+function parseCreateBatchBody(
+  body: Record<string, unknown>,
+  sessionShopId: string,
+): CreateBatchInput {
+  const rawShopId = typeof body['shopId'] === 'string' ? body['shopId'].trim() : '';
+  return {
+    shopId: rawShopId || sessionShopId,
     gtin: typeof body['gtin'] === 'string' ? body['gtin'] : undefined,
     productName: typeof body['productName'] === 'string' ? body['productName'] : undefined,
     category: typeof body['category'] === 'string' ? body['category'] : undefined,
     expiryDate: typeof body['expiryDate'] === 'string' ? body['expiryDate'] : '',
     dateType: typeof body['dateType'] === 'string' ? body['dateType'] : '',
     qty: typeof body['qty'] === 'number' ? body['qty'] : Number(body['qty']),
+    listPricePaise:
+      typeof body['listPricePaise'] === 'number'
+        ? body['listPricePaise']
+        : Number(body['listPricePaise']),
+    floorPaise: parseOptionalInt(body['floorPaise']),
     photoBase64: typeof body['photoBase64'] === 'string' ? body['photoBase64'] : '',
     photoRef: typeof body['photoRef'] === 'string' ? body['photoRef'] : undefined,
     capturedBy: typeof body['capturedBy'] === 'string' ? body['capturedBy'] : '',
@@ -150,6 +221,43 @@ function safeTokenEquals(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+function requireAdminToken(
+  req: IncomingMessage,
+  options: AppServerOptions,
+  res: ServerResponse,
+): boolean {
+  const expectedToken = options.adminToken?.trim();
+  const providedToken = extractBearerOrAdminToken(req);
+  if (!expectedToken || !providedToken || !safeTokenEquals(providedToken, expectedToken)) {
+    sendJson(res, 401, { error: 'Unauthorized' });
+    return false;
+  }
+  return true;
+}
+
+async function requireShopSession(
+  req: IncomingMessage,
+  readPool: Pool,
+  nowMs: number,
+  res: ServerResponse,
+): Promise<ShopSession | null> {
+  const auth = req.headers['authorization'];
+  const rawToken =
+    typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')
+      ? auth.slice(7).trim()
+      : '';
+  if (!rawToken) {
+    sendJson(res, 401, { error: 'Shop session token required' });
+    return null;
+  }
+  const session = await verifyShopSession(readPool, rawToken, nowMs);
+  if (!session) {
+    sendJson(res, 401, { error: 'Invalid or expired shop session' });
+    return null;
+  }
+  return session;
 }
 
 /** Create the modular ShelfLife HTTP server serving both API routes and built PWA assets (§4.2, §16). */
@@ -192,12 +300,7 @@ export function createAppServer(options: AppServerOptions): Server {
         }
 
         if (method === 'POST' && url.pathname === '/admin/agent/run-cycle') {
-          const expectedToken = options.adminToken?.trim();
-          const providedToken = extractBearerOrAdminToken(req);
-          if (!expectedToken || !providedToken || !safeTokenEquals(providedToken, expectedToken)) {
-            sendJson(res, 401, { error: 'Unauthorized' });
-            return;
-          }
+          if (!requireAdminToken(req, options, res)) return;
           if (!options.runMarketCycle) {
             sendJson(res, 503, { error: 'Market agent loop not configured' });
             return;
@@ -207,9 +310,54 @@ export function createAppServer(options: AppServerOptions): Server {
           return;
         }
 
+        if (method === 'GET' && url.pathname === '/admin/shops') {
+          if (!requireAdminToken(req, options, res)) return;
+          const result = await listAdminShops(options.readPool);
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        const approveMatch = /^\/admin\/shops\/([^/]+)\/approve$/.exec(url.pathname);
+        if (method === 'POST' && approveMatch) {
+          if (!requireAdminToken(req, options, res)) return;
+          const shopId = decodeURIComponent(approveMatch[1] ?? '');
+          const body = await readJsonBody(req);
+          const result = await approveShop(options.writePool, shopId, {
+            approvedBy: typeof body['approvedBy'] === 'string' ? body['approvedBy'] : undefined,
+            coldChainApproved:
+              typeof body['coldChainApproved'] === 'boolean'
+                ? body['coldChainApproved']
+                : undefined,
+          });
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
         if (method === 'GET' && url.pathname === '/shops') {
-          const shops = await listActiveShops(options.readPool);
-          sendJson(res, 200, { shops });
+          const result = await listActiveShops(options.readPool);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/shops') {
+          const body = await readJsonBody(req);
+          const shop = await createPendingShop(options.writePool, parseCreateShopBody(body));
+          sendJson(res, 201, { shop });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/shops/login') {
+          const body = await readJsonBody(req);
+          const shopId = typeof body['shopId'] === 'string' ? body['shopId'] : '';
+          const pin = typeof body['pin'] === 'string' ? body['pin'] : '';
+          const result = await loginShopWithPin(options.writePool, { shopId, pin }, nowFn());
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/listings') {
+          const result = await listPublicListings(options.readPool, nowFn());
+          sendJson(res, 200, result, { 'Cache-Control': 'no-store' });
           return;
         }
 
@@ -221,12 +369,17 @@ export function createAppServer(options: AppServerOptions): Server {
         }
 
         if (method === 'POST' && url.pathname === '/batches') {
+          const session = await requireShopSession(req, options.readPool, nowFn(), res);
+          if (!session) return;
           const body = await readJsonBody(req);
-          const batch = await createBatchCapture(
-            options.writePool,
-            parseCreateBatchBody(body),
-            nowFn(),
-          );
+          const input = parseCreateBatchBody(body, session.shopId);
+          if (input.shopId !== session.shopId) {
+            sendJson(res, 403, {
+              error: 'Forbidden: shop session cannot create batches for another shop',
+            });
+            return;
+          }
+          const batch = await createBatchCapture(options.writePool, input, nowFn());
           sendJson(res, 201, { batch });
           return;
         }
@@ -260,13 +413,15 @@ export function createAppServer(options: AppServerOptions): Server {
         }
 
         if (method === 'GET' && url.pathname === '/batches') {
-          const shopId = url.searchParams.get('shopId')?.trim() ?? '';
-          if (!shopId) {
-            sendJson(res, 400, { error: 'shopId query parameter is required' });
+          const session = await requireShopSession(req, options.readPool, nowFn(), res);
+          if (!session) return;
+          const requestedShopId = url.searchParams.get('shopId')?.trim() || session.shopId;
+          if (requestedShopId !== session.shopId) {
+            sendJson(res, 403, { error: 'Forbidden: shop session cannot view another shop' });
             return;
           }
-          const batches = await listShopBatches(options.readPool, shopId);
-          sendJson(res, 200, { batches });
+          const batches = await listShopBatches(options.readPool, requestedShopId, nowFn());
+          sendJson(res, 200, { batches }, { 'Cache-Control': 'no-store' });
           return;
         }
 

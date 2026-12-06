@@ -9,8 +9,8 @@ import type { PaymentPayload, PaymentRequired, PaymentRequirements } from '@x402
 import { HBAR_ASSET_ID } from '@x402/hedera';
 import {
   DEFAULT_POLICY_CONFIG,
-  IST_OFFSET_MS,
   evaluateListingPolicy,
+  formatIstIso,
   getShelfMargins,
   parseIstExpiryDateMs,
   type DateType,
@@ -84,17 +84,6 @@ export function parseOurAccountsSet(
     if (val) set.add(val);
   }
   return set;
-}
-
-function formatIstIso(epochMs: number): string {
-  const shifted = new Date(epochMs + IST_OFFSET_MS);
-  const year = String(shifted.getUTCFullYear()).padStart(4, '0');
-  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(shifted.getUTCDate()).padStart(2, '0');
-  const hour = String(shifted.getUTCHours()).padStart(2, '0');
-  const minute = String(shifted.getUTCMinutes()).padStart(2, '0');
-  const second = String(shifted.getUTCSeconds()).padStart(2, '0');
-  return `${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`;
 }
 
 function isValidCalendarDateYmd(value: string): boolean {

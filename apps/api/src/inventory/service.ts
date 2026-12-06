@@ -1,7 +1,23 @@
 import { createHash } from 'node:crypto';
-import { parseIstExpiryDateMs, type DateType } from '@shelflife/policy';
+import { assertNoPiiPayload } from '@shelflife/hedera';
+import {
+  DEFAULT_POLICY_CONFIG,
+  evaluateListingPolicy,
+  formatIstIso,
+  getShelfMargins,
+  parseIstExpiryDateMs,
+  type DateType,
+  type ShopStatus,
+} from '@shelflife/policy';
+import {
+  computePricePaise,
+  evaluatePriceProposal,
+  type PricingBounds,
+  type PricingParams,
+} from '@shelflife/pricing';
 import type { Pool } from 'pg';
 import { withOutboxTransaction } from '../db/outbox.js';
+import { normalizeShopFloorPolicy, shopBadgeForType, type ShopType } from '../shops/service.js';
 
 export const MAX_BATCH_PHOTO_BYTES = 350_000;
 
@@ -30,10 +46,34 @@ export interface CreateBatchInput {
   expiryDate: string;
   dateType: string;
   qty: number;
+  listPricePaise: number;
+  floorPaise?: number | undefined;
   photoBase64: string;
   photoRef?: string | undefined;
   capturedBy: string;
   confirmed: boolean;
+}
+
+export interface ListingSummary {
+  id: string;
+  batchId: string;
+  shopId: string;
+  shopName: string;
+  shopType: ShopType;
+  badge: string | null;
+  productName: string;
+  category: string;
+  gtin: string | null;
+  qty: number;
+  dateType: DateType;
+  expiryDate: string;
+  listPricePaise: number;
+  currentPricePaise: number;
+  floorPaise: number;
+  nextPriceDropAtIst: string | null;
+  delistAtIst: string;
+  pickupDeadlineIst: string;
+  photoUrl: string;
 }
 
 export interface BatchSummary {
@@ -50,6 +90,89 @@ export interface BatchSummary {
   photoUrl: string;
   capturedBy: string;
   capturedAt: string;
+  listing: ListingSummary | null;
+}
+
+interface StoredListingParams {
+  startDiscountBps: number;
+  steepness: number;
+  floorPaise: number;
+  clearanceStartedAtMs: number;
+  clearanceWindowMs: number;
+  delistAtMs: number;
+  pickupDeadlineMs: number;
+}
+
+function computeNextDropAtMs(
+  pricingParams: PricingParams,
+  ctx: { listPricePaise: number; clearanceWindowMs: number; delistAtMs: number; nowMs: number },
+  currentPricePaise: number,
+): number | null {
+  if (currentPricePaise <= pricingParams.floorPaise || ctx.nowMs >= ctx.delistAtMs) {
+    return null;
+  }
+  const stepMs = 15 * 60 * 1000;
+  for (let t = ctx.nowMs + stepMs; t <= ctx.delistAtMs; t += stepMs) {
+    const nextPrice = computePricePaise(pricingParams, { ...ctx, nowMs: t });
+    if (nextPrice < currentPricePaise) {
+      return t;
+    }
+  }
+  const atDelist = computePricePaise(pricingParams, { ...ctx, nowMs: ctx.delistAtMs });
+  return atDelist < currentPricePaise ? ctx.delistAtMs : null;
+}
+
+function buildLiveListingView(params: {
+  id: string;
+  batchId: string;
+  shopId: string;
+  shopName: string;
+  shopType: ShopType;
+  productName: string;
+  category: string;
+  gtin: string | null;
+  qty: number;
+  dateType: DateType;
+  expiryDate: string;
+  listPricePaise: number;
+  stored: StoredListingParams;
+  nowMs: number;
+}): ListingSummary {
+  const pricingParams: PricingParams = {
+    startDiscountBps: params.stored.startDiscountBps,
+    steepness: params.stored.steepness,
+    floorPaise: params.stored.floorPaise,
+  };
+  const ctx = {
+    listPricePaise: params.listPricePaise,
+    clearanceWindowMs: params.stored.clearanceWindowMs,
+    delistAtMs: params.stored.delistAtMs,
+    nowMs: params.nowMs,
+  };
+  const currentPricePaise = computePricePaise(pricingParams, ctx);
+  const nextDropMs = computeNextDropAtMs(pricingParams, ctx, currentPricePaise);
+
+  return {
+    id: params.id,
+    batchId: params.batchId,
+    shopId: params.shopId,
+    shopName: params.shopName,
+    shopType: params.shopType,
+    badge: shopBadgeForType(params.shopType),
+    productName: params.productName,
+    category: params.category,
+    gtin: params.gtin,
+    qty: params.qty,
+    dateType: params.dateType,
+    expiryDate: params.expiryDate,
+    listPricePaise: params.listPricePaise,
+    currentPricePaise,
+    floorPaise: params.stored.floorPaise,
+    nextPriceDropAtIst: nextDropMs !== null ? formatIstIso(nextDropMs) : null,
+    delistAtIst: formatIstIso(params.stored.delistAtMs),
+    pickupDeadlineIst: formatIstIso(params.stored.pickupDeadlineMs),
+    photoUrl: `/batches/${params.batchId}/photo`,
+  };
 }
 
 /** Look up a product by barcode (GTIN) in ShelfLife's own `products` table (§4.1). */
@@ -115,6 +238,9 @@ export async function createBatchCapture(
   if (!Number.isSafeInteger(input.qty) || input.qty <= 0) {
     throw new InventoryError('qty must be a positive integer', 400);
   }
+  if (!Number.isSafeInteger(input.listPricePaise) || input.listPricePaise <= 0) {
+    throw new InventoryError('listPricePaise must be a positive integer (paise)', 400);
+  }
 
   let expiryAtMs: number;
   try {
@@ -137,8 +263,16 @@ export async function createBatchCapture(
   const category = input.category?.trim() || '';
 
   return withOutboxTransaction(writePool, async ({ client, enqueueOutbox }) => {
-    const shopRes = await client.query<{ id: string; status: string }>(
-      'SELECT id, status FROM shops WHERE id = $1',
+    const shopRes = await client.query<{
+      id: string;
+      name: string;
+      ens_label: string | null;
+      shop_type: ShopType;
+      status: ShopStatus;
+      cold_chain_approved: boolean;
+      floor_policy: unknown;
+    }>(
+      'SELECT id, name, ens_label, shop_type, status, cold_chain_approved, floor_policy FROM shops WHERE id = $1',
       [shopId],
     );
     const shop = shopRes.rows[0];
@@ -185,6 +319,61 @@ export async function createBatchCapture(
       throw new InventoryError('Failed to resolve or create product', 500);
     }
 
+    const shopPolicy = normalizeShopFloorPolicy(shop.floor_policy);
+    const bounds: PricingBounds = {
+      minStartDiscountBps: shopPolicy.minStartDiscountBps,
+      maxStartDiscountBps: shopPolicy.maxStartDiscountBps,
+      minSteepness: shopPolicy.minSteepness,
+      maxSteepness: shopPolicy.maxSteepness,
+      shopMinFloorPaise: shopPolicy.minFloorPaise,
+    };
+    const requestedFloor = Math.min(
+      input.listPricePaise,
+      Math.max(shopPolicy.minFloorPaise, input.floorPaise ?? shopPolicy.defaultFloorPaise),
+    );
+    const pricingProposal = evaluatePriceProposal(
+      {
+        startDiscountBps: shopPolicy.defaultStartDiscountBps,
+        steepness: shopPolicy.defaultSteepness,
+        floorPaise: requestedFloor,
+      },
+      bounds,
+      'clamp',
+      input.listPricePaise,
+    );
+    if (!pricingProposal.params) {
+      throw new InventoryError(pricingProposal.reasons.join('; '), 422);
+    }
+
+    const margins = getShelfMargins(dateType, DEFAULT_POLICY_CONFIG);
+    const delistAtMs = expiryAtMs - margins.delistBeforeExpiryMs;
+    const pickupDeadlineMs = expiryAtMs - margins.minHandoffWindowMs;
+    const clearanceWindowMs = Math.max(1, delistAtMs - nowMs);
+    const initialPricePaise = computePricePaise(pricingProposal.params, {
+      listPricePaise: input.listPricePaise,
+      clearanceWindowMs,
+      delistAtMs,
+      nowMs,
+    });
+
+    const policyDecision = evaluateListingPolicy({
+      shopStatus: shop.status,
+      shopColdChainApproved: shop.cold_chain_approved,
+      shopExcludedCategories: shopPolicy.excludedCategories,
+      category: product.category,
+      dateType,
+      expiryDate: input.expiryDate.trim(),
+      nowMs,
+      pickupDeadlineMs,
+      listPricePaise: input.listPricePaise,
+      pricePaise: initialPricePaise,
+      floorPaise: pricingProposal.params.floorPaise,
+      availableQty: input.qty,
+    });
+    if (!policyDecision.allowed) {
+      throw new InventoryError(policyDecision.reasons.map((r) => r.message).join('; '), 422);
+    }
+
     const photoRef = input.photoRef?.trim() || `pg:sha256:${photoHash.slice(2, 18)}`;
 
     const batchRes = await client.query<{
@@ -229,6 +418,71 @@ export async function createBatchCapture(
       },
     });
 
+    const storedParams: StoredListingParams = {
+      startDiscountBps: pricingProposal.params.startDiscountBps,
+      steepness: pricingProposal.params.steepness,
+      floorPaise: pricingProposal.params.floorPaise,
+      clearanceStartedAtMs: nowMs,
+      clearanceWindowMs,
+      delistAtMs,
+      pickupDeadlineMs,
+    };
+
+    const listingRes = await client.query<{ id: string }>(
+      `INSERT INTO listings (batch_id, list_price_paise, params, current_price_paise, status)
+       VALUES ($1, $2, $3::jsonb, $4, 'active')
+       RETURNING id`,
+      [batchRow.id, input.listPricePaise, JSON.stringify(storedParams), initialPricePaise],
+    );
+    const listingRow = listingRes.rows[0];
+    if (!listingRow) {
+      throw new InventoryError('Failed to persist listing', 500);
+    }
+
+    const listingCreatedPayload: Record<string, unknown> = {
+      v: 1,
+      type: 'order',
+      event: 'listing_created',
+      listingId: listingRow.id,
+      batchId: batchRow.id,
+      shopId,
+      shopType: shop.shop_type,
+      productId: product.id,
+      category: product.category,
+      dateType,
+      expiryDate: batchRow.expiry_date,
+      qty: input.qty,
+      listPricePaise: input.listPricePaise,
+      floorPaise: storedParams.floorPaise,
+      currentPricePaise: initialPricePaise,
+      delistAtIst: formatIstIso(delistAtMs),
+      ts: batchRow.captured_at.toISOString(),
+    };
+    assertNoPiiPayload(listingCreatedPayload);
+    enqueueOutbox({
+      event: 'listing_created',
+      hcsTopic: 'orders',
+      payload: listingCreatedPayload,
+    });
+
+    const shopName = shop.name || shop.ens_label || 'Shop';
+    const listing = buildLiveListingView({
+      id: listingRow.id,
+      batchId: batchRow.id,
+      shopId,
+      shopName,
+      shopType: shop.shop_type,
+      productName: product.name,
+      category: product.category,
+      gtin: product.gtin,
+      qty: input.qty,
+      dateType,
+      expiryDate: batchRow.expiry_date,
+      listPricePaise: input.listPricePaise,
+      stored: storedParams,
+      nowMs,
+    });
+
     return {
       id: batchRow.id,
       shopId,
@@ -243,15 +497,23 @@ export async function createBatchCapture(
       photoUrl: `/batches/${batchRow.id}/photo`,
       capturedBy,
       capturedAt: batchRow.captured_at.toISOString(),
+      listing,
     };
   });
 }
 
 /** List batches for a shop without returning raw photo bytes. */
-export async function listShopBatches(readPool: Pool, shopId: string): Promise<BatchSummary[]> {
+export async function listShopBatches(
+  readPool: Pool,
+  shopId: string,
+  nowMs = Date.now(),
+): Promise<BatchSummary[]> {
   const res = await readPool.query<{
     id: string;
     shop_id: string;
+    shop_name: string;
+    ens_label: string | null;
+    shop_type: ShopType;
     product_id: string;
     gtin: string | null;
     product_name: string;
@@ -262,12 +524,19 @@ export async function listShopBatches(readPool: Pool, shopId: string): Promise<B
     photo_ref: string;
     captured_by: string;
     captured_at: Date;
+    listing_id: string | null;
+    list_price_paise: number | null;
+    listing_params: StoredListingParams | null;
   }>(
-    `SELECT b.id, b.shop_id, b.product_id, p.gtin, p.name AS product_name, p.category,
+    `SELECT b.id, b.shop_id, s.name AS shop_name, s.ens_label, s.shop_type,
+            b.product_id, p.gtin, p.name AS product_name, p.category,
             b.expiry_date::text AS expiry_date, b.date_type, b.qty, b.photo_ref,
-            b.captured_by, b.captured_at
+            b.captured_by, b.captured_at,
+            l.id AS listing_id, l.list_price_paise, l.params AS listing_params
        FROM batches b
        JOIN products p ON p.id = b.product_id
+       JOIN shops s ON s.id = b.shop_id
+       LEFT JOIN listings l ON l.batch_id = b.id AND l.status = 'active'
       WHERE b.shop_id = $1
       ORDER BY b.captured_at DESC
       LIMIT 100`,
@@ -288,7 +557,93 @@ export async function listShopBatches(readPool: Pool, shopId: string): Promise<B
     photoUrl: `/batches/${r.id}/photo`,
     capturedBy: r.captured_by,
     capturedAt: r.captured_at.toISOString(),
+    listing:
+      r.listing_id && r.list_price_paise && r.listing_params
+        ? buildLiveListingView({
+            id: r.listing_id,
+            batchId: r.id,
+            shopId: r.shop_id,
+            shopName: r.shop_name || r.ens_label || 'Shop',
+            shopType: r.shop_type,
+            productName: r.product_name,
+            category: r.category,
+            gtin: r.gtin,
+            qty: r.qty,
+            dateType: r.date_type,
+            expiryDate: r.expiry_date,
+            listPricePaise: r.list_price_paise,
+            stored: r.listing_params,
+            nowMs,
+          })
+        : null,
   }));
+}
+
+/** Public active listings with live computed price, next drop time, and delist time in IST (never PII). */
+export async function listPublicListings(
+  readPool: Pool,
+  nowMs = Date.now(),
+): Promise<{
+  listings: ListingSummary[];
+  pilotListingCount: number;
+  teamDemoListingCount: number;
+}> {
+  const res = await readPool.query<{
+    id: string;
+    batch_id: string;
+    shop_id: string;
+    shop_name: string;
+    ens_label: string | null;
+    shop_type: ShopType;
+    product_name: string;
+    category: string;
+    gtin: string | null;
+    qty: number;
+    date_type: DateType;
+    expiry_date: string;
+    list_price_paise: number;
+    params: StoredListingParams;
+  }>(
+    `SELECT l.id, l.batch_id, b.shop_id, s.name AS shop_name, s.ens_label, s.shop_type,
+            p.name AS product_name, p.category, p.gtin, b.qty, b.date_type,
+            b.expiry_date::text AS expiry_date, l.list_price_paise, l.params
+       FROM listings l
+       JOIN batches b ON b.id = l.batch_id
+       JOIN products p ON p.id = b.product_id
+       JOIN shops s ON s.id = b.shop_id
+      WHERE l.status = 'active'
+        AND s.status = 'active'
+        AND b.qty > 0
+      ORDER BY l.created_at DESC
+      LIMIT 100`,
+  );
+
+  const listings: ListingSummary[] = [];
+  for (const r of res.rows) {
+    if (nowMs >= r.params.delistAtMs) continue;
+    listings.push(
+      buildLiveListingView({
+        id: r.id,
+        batchId: r.batch_id,
+        shopId: r.shop_id,
+        shopName: r.shop_name || r.ens_label || 'Shop',
+        shopType: r.shop_type,
+        productName: r.product_name,
+        category: r.category,
+        gtin: r.gtin,
+        qty: r.qty,
+        dateType: r.date_type,
+        expiryDate: r.expiry_date,
+        listPricePaise: r.list_price_paise,
+        stored: r.params,
+        nowMs,
+      }),
+    );
+  }
+
+  const pilotListingCount = listings.filter((l) => l.shopType === 'pilot').length;
+  const teamDemoListingCount = listings.filter((l) => l.shopType === 'team_demo').length;
+  return { listings, pilotListingCount, teamDemoListingCount };
 }
 
 /** Fetch stored JPEG/PNG packet photo bytes from Postgres (`§16`). */
@@ -301,17 +656,43 @@ export async function getBatchPhotoBytes(readPool: Pool, batchId: string): Promi
 }
 
 /** List active shops (safe public fields only; zero PII/UPI VPA/licence). */
-export async function listActiveShops(
-  readPool: Pool,
-): Promise<Array<{ id: string; ensLabel: string | null; status: string }>> {
-  const res = await readPool.query<{ id: string; ens_label: string | null; status: string }>(
-    "SELECT id, ens_label, status FROM shops WHERE status = 'active' ORDER BY created_at ASC",
+export async function listActiveShops(readPool: Pool): Promise<{
+  shops: Array<{
+    id: string;
+    name: string;
+    ensLabel: string | null;
+    shopType: ShopType;
+    badge: string | null;
+    status: string;
+    coldChainApproved: boolean;
+  }>;
+  pilotCount: number;
+  teamDemoCount: number;
+}> {
+  const res = await readPool.query<{
+    id: string;
+    name: string;
+    ens_label: string | null;
+    shop_type: ShopType;
+    status: string;
+    cold_chain_approved: boolean;
+  }>(
+    "SELECT id, name, ens_label, shop_type, status, cold_chain_approved FROM shops WHERE status = 'active' ORDER BY created_at ASC",
   );
-  return res.rows.map((r) => ({
+  const shops = res.rows.map((r) => ({
     id: r.id,
+    name: r.name || r.ens_label || 'Shop',
     ensLabel: r.ens_label,
+    shopType: r.shop_type,
+    badge: shopBadgeForType(r.shop_type),
     status: r.status,
+    coldChainApproved: r.cold_chain_approved,
   }));
+  return {
+    shops,
+    pilotCount: shops.filter((s) => s.shopType === 'pilot').length,
+    teamDemoCount: shops.filter((s) => s.shopType === 'team_demo').length,
+  };
 }
 
 /** Fetch an off-chain oversized HCS payload by SHA-256 hash (`§4.14` #7). */

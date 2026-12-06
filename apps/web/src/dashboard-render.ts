@@ -148,6 +148,53 @@ export interface QuoteProbeView {
   errorMessage?: string | undefined;
 }
 
+export interface PublicListingView {
+  id: string;
+  batchId: string;
+  shopId: string;
+  shopName: string;
+  shopType: string;
+  badge: string | null;
+  productName: string;
+  category: string;
+  gtin: string | null;
+  qty: number;
+  dateType: string;
+  expiryDate: string;
+  listPricePaise: number;
+  currentPricePaise: number;
+  floorPaise: number;
+  nextPriceDropAtIst: string | null;
+  delistAtIst: string;
+  pickupDeadlineIst: string;
+  photoUrl: string;
+}
+
+export interface ListingsResponse {
+  listings: PublicListingView[];
+  pilotListingCount: number;
+  teamDemoListingCount: number;
+}
+
+export interface AdminShopView {
+  id: string;
+  name: string;
+  shopType: string;
+  badge: string | null;
+  status: string;
+  fssaiStatus: string;
+  coldChainApproved: boolean;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminShopsResponse {
+  shops: AdminShopView[];
+  pilotCount: number;
+  teamDemoCount: number;
+}
+
 export interface DashboardViewState {
   ledgerState:
     | { status: 'loading' }
@@ -157,6 +204,12 @@ export interface DashboardViewState {
     | { status: 'loading' }
     | { status: 'error'; message: string }
     | { status: 'ready'; data: AgentsResponse };
+  listingsState?:
+    | { status: 'loading' }
+    | { status: 'error'; message: string }
+    | { status: 'ready'; data: ListingsResponse }
+    | undefined;
+  adminShopsState?: AdminShopsResponse | undefined;
   quoteProbe: QuoteProbeView;
   hasAdminToken: boolean;
   adminBusy: boolean;
@@ -538,6 +591,82 @@ function renderAgentIdentitiesSection(state: DashboardViewState['agentsState']):
   </section>`;
 }
 
+function formatInrPaise(paise: number): string {
+  return `₹${(paise / 100).toFixed(2)}`;
+}
+
+function renderListingsSection(state: DashboardViewState['listingsState']): string {
+  if (!state || state.status !== 'ready' || state.data.listings.length === 0) {
+    return '';
+  }
+  const { listings, pilotListingCount, teamDemoListingCount } = state.data;
+  return `<section class="card" aria-label="Live listings">
+    <h2>Live Listings</h2>
+    <p class="stat-sub">
+      Pilot listings: <strong>${String(pilotListingCount)}</strong>${
+        teamDemoListingCount > 0
+          ? ` · Team demo listings: <strong>${String(teamDemoListingCount)}</strong> (excluded from pilot counts)`
+          : ''
+      }
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Product</th><th>Shop</th><th>Qty</th><th>Live Price</th><th>Next Drop (IST)</th><th>Delists (IST)</th><th>Photo</th></tr>
+        </thead>
+        <tbody>
+          ${listings
+            .map((item) => {
+              const badgeHtml = item.badge
+                ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${escHtml(item.badge)}</span>`
+                : '';
+              return `<tr>
+                <td><strong>${escHtml(item.productName)}</strong><br/><span class="stat-sub">${escHtml(item.category)} · ${escHtml(item.dateType)} ${escHtml(item.expiryDate)}</span></td>
+                <td>${escHtml(item.shopName)}${badgeHtml}</td>
+                <td>${String(item.qty)}</td>
+                <td><strong>${escHtml(formatInrPaise(item.currentPricePaise))}</strong><br/><span class="stat-sub">MRP ${escHtml(formatInrPaise(item.listPricePaise))}</span></td>
+                <td><code>${escHtml(item.nextPriceDropAtIst ?? 'At floor')}</code></td>
+                <td><code>${escHtml(item.delistAtIst)}</code></td>
+                <td><a href="${escHtml(item.photoUrl)}" target="_blank" rel="noopener noreferrer">Evidence</a></td>
+              </tr>`;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  </section>`;
+}
+
+function renderPendingShopsAdminBlock(state: DashboardViewState): string {
+  if (!state.hasAdminToken) return '';
+  const pending = (state.adminShopsState?.shops ?? []).filter((s) => s.status === 'pending');
+  return `<div class="admin-pending-shops" style="margin-top:12px;">
+    <h3 style="margin:0 0 6px; font-size:14px;">Pending Shops (${String(pending.length)})</h3>
+    ${
+      pending.length === 0
+        ? '<p class="stat-sub" style="margin:0;">No pending shop applications.</p>'
+        : `<div class="table-wrap"><table>
+            <thead><tr><th>Shop</th><th>Type</th><th>FSSAI</th><th>Action</th></tr></thead>
+            <tbody>
+              ${pending
+                .map((shop) => {
+                  const badgeHtml = shop.badge
+                    ? ` <span class="badge" style="background:#fff4db; color:#7a4f00;">${escHtml(shop.badge)}</span>`
+                    : '';
+                  return `<tr>
+                    <td><strong>${escHtml(shop.name)}</strong><br/><code>${escHtml(shop.id)}</code></td>
+                    <td>${escHtml(shop.shopType)}${badgeHtml}</td>
+                    <td>${escHtml(shop.fssaiStatus)}${shop.coldChainApproved ? ' · cold-chain' : ''}</td>
+                    <td><button type="button" class="approve-shop-btn" data-approve-shop-id="${escHtml(shop.id)}" ${state.adminBusy ? 'disabled' : ''}>Approve</button></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table></div>`
+    }
+  </div>`;
+}
+
 /** Pure HTML renderer for the public dashboard (`/`). Every numeric figure comes strictly from API state. */
 export function renderDashboardHtml(state: DashboardViewState): string {
   const ledger = state.ledgerState.status === 'ready' ? state.ledgerState.data : null;
@@ -563,11 +692,13 @@ export function renderDashboardHtml(state: DashboardViewState): string {
                 ${state.adminBusy ? 'Running market cycle...' : 'Run agent cycle'}
               </button>
               ${state.adminStatusMessage ? `<span class="status">${escHtml(state.adminStatusMessage)}</span>` : ''}
-            </div>`
+            </div>
+            ${renderPendingShopsAdminBlock(state)}`
           : ''
       }
     </section>
 
+    ${renderListingsSection(state.listingsState)}
     ${renderBooksSection(state.ledgerState)}
     ${renderDecisionsSection(state.ledgerState)}
     ${renderPaidApiSection(state.quoteProbe)}

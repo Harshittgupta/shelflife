@@ -141,6 +141,18 @@ export function getIstCalendarDay(epochMs: number): string {
   return new Date(epochMs + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
+/** Format an epoch ms timestamp as ISO-8601 in `Asia/Kolkata` (`+05:30`). */
+export function formatIstIso(epochMs: number): string {
+  const shifted = new Date(epochMs + IST_OFFSET_MS);
+  const year = String(shifted.getUTCFullYear()).padStart(4, '0');
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(shifted.getUTCDate()).padStart(2, '0');
+  const hour = String(shifted.getUTCHours()).padStart(2, '0');
+  const minute = String(shifted.getUTCMinutes()).padStart(2, '0');
+  const second = String(shifted.getUTCSeconds()).padStart(2, '0');
+  return `${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`;
+}
+
 /** Validate policy configuration invariants (§8 use_by stricter than best_before). */
 export function validatePolicyConfig(config: PolicyConfig): PolicyViolation[] {
   const errors: PolicyViolation[] = [];
