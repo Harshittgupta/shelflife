@@ -96,6 +96,44 @@ function isValidCalendarDateYmd(value: string): boolean {
   }
 }
 
+const PAYMENT_IDENTIFIER_RE = /^[a-zA-Z0-9_-]{16,128}$/;
+
+interface StoredProofRow {
+  tx_id: string;
+  endpoint: string;
+  request_key: string;
+  response_status: number | null;
+  response_body: Record<string, unknown> | null;
+  response_headers: Record<string, string> | null;
+  settlement_tx_id: string | null;
+  idempotency_key: string | null;
+}
+
+function extractPaymentIdentifierId(
+  payload: PaymentPayload | null,
+): { ok: true; id?: string | undefined } | { ok: false; error: string } {
+  if (!payload?.extensions) return { ok: true };
+  const ext = payload.extensions['payment-identifier'];
+  if (ext === undefined || ext === null) return { ok: true };
+  if (typeof ext !== 'object' || Array.isArray(ext)) {
+    return { ok: false, error: 'Invalid payment-identifier extension object' };
+  }
+  const info = (ext as Record<string, unknown>)['info'];
+  if (info === undefined || info === null) return { ok: true };
+  if (typeof info !== 'object' || Array.isArray(info)) {
+    return { ok: false, error: 'Invalid payment-identifier.info object' };
+  }
+  const rawId = (info as Record<string, unknown>)['id'];
+  if (rawId === undefined || rawId === null) return { ok: true };
+  if (typeof rawId !== 'string' || !PAYMENT_IDENTIFIER_RE.test(rawId)) {
+    return {
+      ok: false,
+      error: 'Invalid payment-identifier id (must be 16-128 chars of [a-zA-Z0-9_-])',
+    };
+  }
+  return { ok: true, id: rawId };
+}
+
 function headerLookup(
   headers: Record<string, string | string[] | undefined>,
   name: string,
@@ -155,6 +193,20 @@ export function buildX402PaymentRequired(params: {
       mimeType: 'application/json',
     },
     accepts: [usdcAccept, hbarAccept],
+    extensions: {
+      'payment-identifier': {
+        info: { required: false },
+        schema: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          properties: {
+            required: { type: 'boolean' },
+            id: { type: 'string', minLength: 16, maxLength: 128 },
+          },
+          required: ['required'],
+        },
+      },
+    },
   };
 
   return {
@@ -320,6 +372,7 @@ export class X402Service {
   private readonly mirrorPollIntervalMs: number;
   private readonly nowFn: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly proofLocks = new Map<string, Promise<void>>();
 
   constructor(config: X402ServiceConfig) {
     this.writePool = config.writePool;
@@ -560,7 +613,7 @@ export class X402Service {
     }
 
     const shopColdChainApproved = rawColdChain === 'true';
-    const requestKey = `listPricePaise=${String(listPricePaise)}&category=${category}&dateType=${rawDateType}&expiryDate=${expiryDate}&floorPaise=${String(floorPaise)}`;
+    const requestKey = `listPricePaise=${String(listPricePaise)}&category=${category}&dateType=${rawDateType}&expiryDate=${expiryDate}&floorPaise=${String(floorPaise)}&coldChain=${String(shopColdChainApproved)}`;
 
     return this.redeemPaymentAndExecute({
       endpoint: '/quote',
@@ -686,6 +739,126 @@ export class X402Service {
     };
   }
 
+  private async withProofLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.proofLocks.get(lockKey) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(
+      () => gate,
+      () => gate,
+    );
+    this.proofLocks.set(lockKey, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.proofLocks.get(lockKey) === tail) {
+        this.proofLocks.delete(lockKey);
+      }
+    }
+  }
+
+  private async withProofLocks<T>(lockKeys: string[], fn: () => Promise<T>): Promise<T> {
+    const runAt = (index: number): Promise<T> => {
+      const key = lockKeys[index];
+      if (!key) return fn();
+      return this.withProofLock(key, () => runAt(index + 1));
+    };
+    return runAt(0);
+  }
+
+  private async lookupStoredProof(
+    txId: string | undefined,
+    endpoint: string,
+    idempotencyKey: string | undefined,
+  ): Promise<{ byTx: StoredProofRow | null; byIdemp: StoredProofRow | null }> {
+    let byTx: StoredProofRow | null = null;
+    if (txId) {
+      const res = await this.readPool.query<StoredProofRow>(
+        `SELECT tx_id, endpoint, request_key, response_status, response_body, response_headers,
+                settlement_tx_id, idempotency_key
+           FROM x402_payment_proofs
+          WHERE tx_id = $1`,
+        [txId],
+      );
+      byTx = res.rows[0] ?? null;
+    }
+
+    let byIdemp: StoredProofRow | null = null;
+    if (idempotencyKey) {
+      const res = await this.readPool.query<StoredProofRow>(
+        `SELECT tx_id, endpoint, request_key, response_status, response_body, response_headers,
+                settlement_tx_id, idempotency_key
+           FROM x402_payment_proofs
+          WHERE endpoint = $1 AND idempotency_key = $2`,
+        [endpoint, idempotencyKey],
+      );
+      byIdemp = res.rows[0] ?? null;
+    }
+
+    return { byTx, byIdemp };
+  }
+
+  private resolveStoredReplay(
+    found: { byTx: StoredProofRow | null; byIdemp: StoredProofRow | null },
+    params: {
+      endpoint: '/forecast' | '/quote';
+      requestKey: string;
+      requestUrl: string;
+      description: string;
+    },
+  ): X402EndpointResult | null {
+    const { byTx, byIdemp } = found;
+    if (byTx) {
+      if (byTx.endpoint !== params.endpoint || byTx.request_key !== params.requestKey) {
+        return {
+          statusCode: 409,
+          body: {
+            error: 'Payment proof has already been redeemed for different request parameters',
+            reason: 'reused_proof',
+            endpoint: byTx.endpoint,
+            transaction: byTx.settlement_tx_id ?? byTx.tx_id,
+          },
+        };
+      }
+      if (byTx.response_status === 200 && byTx.response_body !== null) {
+        return {
+          statusCode: 200,
+          headers: byTx.response_headers ?? undefined,
+          body: byTx.response_body,
+        };
+      }
+      return this.build402Result(params, 'Payment proof has already been redeemed', 'reused_proof');
+    }
+
+    if (byIdemp) {
+      if (byIdemp.request_key !== params.requestKey) {
+        return {
+          statusCode: 409,
+          body: {
+            error: 'Idempotency key has already been used for different request parameters',
+            reason: 'idempotency_key_conflict',
+            endpoint: byIdemp.endpoint,
+            transaction: byIdemp.settlement_tx_id ?? byIdemp.tx_id,
+          },
+        };
+      }
+      if (byIdemp.response_status === 200 && byIdemp.response_body !== null) {
+        return {
+          statusCode: 200,
+          headers: byIdemp.response_headers ?? undefined,
+          body: byIdemp.response_body,
+        };
+      }
+      return this.build402Result(params, 'Payment proof has already been redeemed', 'reused_proof');
+    }
+
+    return null;
+  }
+
   private async redeemPaymentAndExecute(params: {
     endpoint: '/forecast' | '/quote';
     requestKey: string;
@@ -695,18 +868,31 @@ export class X402Service {
     computeResponse: () => Record<string, unknown>;
   }): Promise<X402EndpointResult> {
     const activePriceTinybars = await this.getActivePriceTinybars();
+    const headerIdempKey = headerLookup(params.headers, 'idempotency-key');
     const paymentSigHeader =
       headerLookup(params.headers, 'payment-signature') ??
       headerLookup(params.headers, 'x-payment');
     const directTxIdHeader = headerLookup(params.headers, 'x-hedera-txid');
 
     if (!paymentSigHeader && !directTxIdHeader) {
+      if (headerIdempKey) {
+        const replay = await this.withProofLock(
+          `idemp:${params.endpoint}:${headerIdempKey}`,
+          async () =>
+            this.resolveStoredReplay(
+              await this.lookupStoredProof(undefined, params.endpoint, headerIdempKey),
+              params,
+            ),
+        );
+        if (replay) return replay;
+      }
       return this.build402Result(params, 'Payment Required', undefined, activePriceTinybars);
     }
 
     let decodedPayload: PaymentPayload | null = null;
     let candidateTxId: string | undefined = directTxIdHeader;
     let expectedAsset: 'USDC' | 'HBAR' | undefined;
+    let clientIdempotencyKey = headerIdempKey;
 
     if (paymentSigHeader) {
       try {
@@ -718,6 +904,24 @@ export class X402Service {
           'invalid_payment_header',
         );
       }
+
+      const paymentIdCheck = extractPaymentIdentifierId(decodedPayload);
+      if (!paymentIdCheck.ok) {
+        return {
+          statusCode: 400,
+          body: { error: paymentIdCheck.error, reason: 'invalid_payment_identifier' },
+        };
+      }
+      if (headerIdempKey && paymentIdCheck.id && headerIdempKey !== paymentIdCheck.id) {
+        return {
+          statusCode: 400,
+          body: {
+            error: 'Conflicting Idempotency-Key header and payment-identifier extension id',
+            reason: 'conflicting_idempotency_key',
+          },
+        };
+      }
+      clientIdempotencyKey = paymentIdCheck.id ?? headerIdempKey;
 
       const acceptedAsset = decodedPayload.accepted.asset;
       if (acceptedAsset === HBAR_ASSET_ID || acceptedAsset.toUpperCase() === 'HBAR') {
@@ -806,148 +1010,165 @@ export class X402Service {
     }
 
     const preNormalizedTxId = toMirrorTransactionId(candidateTxId);
+    const lockKeys = [
+      `tx:${preNormalizedTxId}`,
+      ...(clientIdempotencyKey ? [`idemp:${params.endpoint}:${clientIdempotencyKey}`] : []),
+    ];
 
-    // Reject reused proofs BEFORE invoking facilitator /settle so retries can never double-charge
-    const existingProof = await this.readPool.query<{ tx_id: string }>(
-      'SELECT tx_id FROM x402_payment_proofs WHERE tx_id = $1',
-      [preNormalizedTxId],
-    );
-    if (existingProof.rows[0]) {
-      return this.build402Result(params, 'Payment proof has already been redeemed', 'reused_proof');
-    }
+    return this.withProofLocks(lockKeys, async () => {
+      // Check stored replay BEFORE invoking facilitator /settle so retries & concurrent duplicates settle once
+      const existingReplay = this.resolveStoredReplay(
+        await this.lookupStoredProof(preNormalizedTxId, params.endpoint, clientIdempotencyKey),
+        params,
+      );
+      if (existingReplay) {
+        return existingReplay;
+      }
 
-    // If caller submitted a partially-signed x402 v2 payload (no direct txId header), settle via facilitator first
-    let settledTxId = preNormalizedTxId;
-    if (decodedPayload && typeof decodedPayload.payload['transaction'] === 'string') {
-      const { paymentRequired } = buildX402PaymentRequired({
-        resourceUrl: params.requestUrl,
-        description: params.description,
+      // If caller submitted a partially-signed x402 v2 payload (no direct txId header), settle via facilitator first
+      let settledTxId = preNormalizedTxId;
+      if (decodedPayload && typeof decodedPayload.payload['transaction'] === 'string') {
+        const { paymentRequired } = buildX402PaymentRequired({
+          resourceUrl: params.requestUrl,
+          description: params.description,
+          priceUsdcUnits: this.priceUsdcUnits,
+          priceTinybars: activePriceTinybars,
+          payToAccountId: this.marketAccountId,
+          usdcTokenId: this.usdcTokenId,
+          feePayerAccountId: this.blockyFeePayer,
+          facilitatorUrl: this.facilitatorUrl,
+        });
+        const requirements =
+          expectedAsset === 'HBAR'
+            ? paymentRequired.accepts.find((a) => a.asset === HBAR_ASSET_ID)
+            : paymentRequired.accepts.find((a) => a.asset === this.usdcTokenId);
+        if (!requirements) {
+          return this.build402Result(params, 'Server payment requirements missing');
+        }
+        const verified = await this.facilitator.verify(decodedPayload, requirements);
+        if (!verified.isValid) {
+          return this.build402Result(
+            params,
+            verified.invalidMessage ?? 'Facilitator verification failed',
+            verified.invalidReason ?? 'facilitator_verify_failed',
+          );
+        }
+        const settled = await this.facilitator.settle(decodedPayload, requirements);
+        if (!settled.success) {
+          return this.build402Result(
+            params,
+            settled.errorMessage ?? 'Facilitator settlement failed',
+            settled.errorReason ?? 'facilitator_settle_failed',
+          );
+        }
+        if (settled.transaction) {
+          settledTxId = toMirrorTransactionId(settled.transaction);
+        }
+      }
+
+      // Independently verify settled payment on Hedera Mirror Node before returning data (§4.8)
+      const mirrorTxs = await this.pollMirrorTransaction(settledTxId);
+      const mirrorCheck = verifyMirrorPaymentTransfer(mirrorTxs, {
+        payToAccountId: this.marketAccountId,
+        feePayerAccountId: this.blockyFeePayer,
+        usdcTokenId: this.usdcTokenId,
         priceUsdcUnits: this.priceUsdcUnits,
         priceTinybars: activePriceTinybars,
-        payToAccountId: this.marketAccountId,
-        usdcTokenId: this.usdcTokenId,
-        feePayerAccountId: this.blockyFeePayer,
-        facilitatorUrl: this.facilitatorUrl,
+        expectedAsset,
       });
-      const requirements =
-        expectedAsset === 'HBAR'
-          ? paymentRequired.accepts.find((a) => a.asset === HBAR_ASSET_ID)
-          : paymentRequired.accepts.find((a) => a.asset === this.usdcTokenId);
-      if (!requirements) {
-        return this.build402Result(params, 'Server payment requirements missing');
-      }
-      const verified = await this.facilitator.verify(decodedPayload, requirements);
-      if (!verified.isValid) {
+      if (!mirrorCheck.ok) {
         return this.build402Result(
           params,
-          verified.invalidMessage ?? 'Facilitator verification failed',
-          verified.invalidReason ?? 'facilitator_verify_failed',
+          mirrorCheck.reason,
+          mirrorCheck.reason.startsWith('Underpaid') ? 'underpaid_proof' : 'mirror_unverified',
+          activePriceTinybars,
         );
       }
-      const settled = await this.facilitator.settle(decodedPayload, requirements);
-      if (!settled.success) {
-        return this.build402Result(
-          params,
-          settled.errorMessage ?? 'Facilitator settlement failed',
-          settled.errorReason ?? 'facilitator_settle_failed',
-        );
-      }
-      if (settled.transaction) {
-        settledTxId = toMirrorTransactionId(settled.transaction);
-      }
-    }
 
-    // Independently verify settled payment on Hedera Mirror Node before returning data (§4.8)
-    const mirrorTxs = await this.pollMirrorTransaction(settledTxId);
-    const mirrorCheck = verifyMirrorPaymentTransfer(mirrorTxs, {
-      payToAccountId: this.marketAccountId,
-      feePayerAccountId: this.blockyFeePayer,
-      usdcTokenId: this.usdcTokenId,
-      priceUsdcUnits: this.priceUsdcUnits,
-      priceTinybars: activePriceTinybars,
-      expectedAsset,
-    });
-    if (!mirrorCheck.ok) {
-      return this.build402Result(
-        params,
-        mirrorCheck.reason,
-        mirrorCheck.reason.startsWith('Underpaid') ? 'underpaid_proof' : 'mirror_unverified',
-        activePriceTinybars,
-      );
-    }
-
-    const isInternal = this.ourAccounts.has(mirrorCheck.payerAccount);
-    const ts = new Date(this.nowFn()).toISOString();
-
-    try {
-      await withOutboxTransaction(this.writePool, async ({ client, enqueueOutbox }) => {
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [settledTxId]);
-        const dup = await client.query<{ tx_id: string }>(
-          'SELECT tx_id FROM x402_payment_proofs WHERE tx_id = $1',
-          [settledTxId],
-        );
-        if (dup.rows[0]) {
-          throw new Error('REUSED_PROOF');
-        }
-        await client.query(
-          `INSERT INTO x402_payment_proofs (
-             tx_id, endpoint, request_key, payer_account, asset, amount_base_units, is_internal
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            settledTxId,
-            params.endpoint,
-            params.requestKey,
-            mirrorCheck.payerAccount,
-            mirrorCheck.asset,
-            mirrorCheck.paidAmount.toString(),
-            isInternal,
-          ],
-        );
-        enqueueOutbox({
-          event: 'forecast_call_paid',
-          hcsTopic: 'forecast-calls',
-          payload: {
-            v: 1,
-            type: 'forecast_call',
-            event: 'forecast_call_paid',
-            endpoint: params.endpoint,
-            txId: settledTxId,
-            payerAccount: mirrorCheck.payerAccount,
-            isInternal,
-            internal: isInternal,
-            asset: mirrorCheck.asset,
-            amount: mirrorCheck.paidAmount.toString(),
-            requestKey: params.requestKey,
-            ts,
-          },
-        });
+      const payload = params.computeResponse();
+      const encodedReceipt = encodePaymentResponseHeader({
+        success: true,
+        transaction: settledTxId,
+        network: HEDERA_TESTNET_CAIP2,
+        payer: mirrorCheck.payerAccount,
       });
-    } catch (err) {
-      if (err instanceof Error && err.message === 'REUSED_PROOF') {
-        return this.build402Result(
-          params,
-          'Payment proof has already been redeemed',
-          'reused_proof',
-        );
-      }
-      throw err;
-    }
-
-    const payload = params.computeResponse();
-    const encodedReceipt = encodePaymentResponseHeader({
-      success: true,
-      transaction: settledTxId,
-      network: HEDERA_TESTNET_CAIP2,
-      payer: mirrorCheck.payerAccount,
-    });
-
-    return {
-      statusCode: 200,
-      headers: {
+      const responseHeaders: Record<string, string> = {
         'PAYMENT-RESPONSE': encodedReceipt,
-      },
-      body: payload,
-    };
+      };
+      const isInternal = this.ourAccounts.has(mirrorCheck.payerAccount);
+      const ts = new Date(this.nowFn()).toISOString();
+
+      try {
+        await withOutboxTransaction(this.writePool, async ({ client, enqueueOutbox }) => {
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [settledTxId]);
+          const dup = await client.query<{ tx_id: string }>(
+            'SELECT tx_id FROM x402_payment_proofs WHERE tx_id = $1',
+            [settledTxId],
+          );
+          if (dup.rows[0]) {
+            throw new Error('REUSED_PROOF');
+          }
+          await client.query(
+            `INSERT INTO x402_payment_proofs (
+               tx_id, endpoint, request_key, payer_account, asset, amount_base_units, is_internal,
+               response_status, response_body, response_headers, settlement_tx_id, idempotency_key
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12)`,
+            [
+              settledTxId,
+              params.endpoint,
+              params.requestKey,
+              mirrorCheck.payerAccount,
+              mirrorCheck.asset,
+              mirrorCheck.paidAmount.toString(),
+              isInternal,
+              200,
+              JSON.stringify(payload),
+              JSON.stringify(responseHeaders),
+              settledTxId,
+              clientIdempotencyKey ?? null,
+            ],
+          );
+          enqueueOutbox({
+            event: 'forecast_call_paid',
+            hcsTopic: 'forecast-calls',
+            payload: {
+              v: 1,
+              type: 'forecast_call',
+              event: 'forecast_call_paid',
+              endpoint: params.endpoint,
+              txId: settledTxId,
+              payerAccount: mirrorCheck.payerAccount,
+              isInternal,
+              internal: isInternal,
+              asset: mirrorCheck.asset,
+              amount: mirrorCheck.paidAmount.toString(),
+              requestKey: params.requestKey,
+              ts,
+            },
+          });
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'REUSED_PROOF') {
+          const raceReplay = this.resolveStoredReplay(
+            await this.lookupStoredProof(settledTxId, params.endpoint, clientIdempotencyKey),
+            params,
+          );
+          if (raceReplay) return raceReplay;
+          return this.build402Result(
+            params,
+            'Payment proof has already been redeemed',
+            'reused_proof',
+          );
+        }
+        throw err;
+      }
+
+      return {
+        statusCode: 200,
+        headers: responseHeaders,
+        body: payload,
+      };
+    });
   }
 }

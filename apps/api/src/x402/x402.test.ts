@@ -13,6 +13,7 @@ import {
 import {
   decodePaymentRequiredHeader,
   decodePaymentResponseHeader,
+  decodePaymentSignatureHeader,
   encodePaymentResponseHeader,
   encodePaymentSignatureHeader,
 } from '@x402/core/http';
@@ -426,6 +427,48 @@ describe.skipIf(!TEST_DATABASE_URL)(
       expect(forecastPrHdr).toBeTruthy();
       const forecastPr = decodePaymentRequiredHeader(forecastPrHdr);
       expect(forecastPr.accepts.some((a) => a.asset === HBAR_ASSET_ID)).toBe(true);
+      expect(decodedPr.extensions?.['payment-identifier']).toEqual({
+        info: { required: false },
+        schema: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          properties: {
+            required: { type: 'boolean' },
+            id: { type: 'string', minLength: 16, maxLength: 128 },
+          },
+          required: ['required'],
+        },
+      });
+    });
+
+    it('rejects invalid PAYMENT-SIGNATURE headers and invalid payment-identifier ids before settling', async () => {
+      const badSigRes = await fetch(
+        `${baseUrl}/quote?listPricePaise=12000&category=staples&dateType=best_before&expiryDate=2026-12-10`,
+        { headers: { 'PAYMENT-SIGNATURE': 'not-valid-base64-json' } },
+      );
+      expect(badSigRes.status).toBe(402);
+      const badSigBody = (await badSigRes.json()) as Record<string, unknown>;
+      expect(badSigBody['reason']).toBe('invalid_payment_header');
+
+      const proofWithBadExt = await buildSignedUsdcPaymentHeaderAsync({
+        payerAccountId: outsideCallerAccount,
+        payerKey: outsideCallerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountUsdcUnits: 50_000n,
+      });
+      const decodedBad = decodePaymentSignatureHeader(proofWithBadExt.encodedHeader);
+      decodedBad.extensions = {
+        'payment-identifier': { info: { required: false, id: 'short' } },
+      };
+      const badExtRes = await fetch(
+        `${baseUrl}/quote?listPricePaise=12000&category=staples&dateType=best_before&expiryDate=2026-12-10`,
+        { headers: { 'PAYMENT-SIGNATURE': encodePaymentSignatureHeader(decodedBad) } },
+      );
+      expect(badExtRes.status).toBe(400);
+      const badExtBody = (await badExtRes.json()) as Record<string, unknown>;
+      expect(badExtBody['reason']).toBe('invalid_payment_identifier');
+      expect(settleCount).toBe(0);
     });
 
     it('rejects underpaid proofs without settling or serving paid content', async () => {
@@ -497,14 +540,44 @@ describe.skipIf(!TEST_DATABASE_URL)(
       );
       expect(qBody.markdownSchedule.length).toBe(5);
 
-      // Reusing the SAME proof is rejected with 402 and NEVER calls settle() again!
+      // Reusing the SAME proof with the SAME params returns the identical 200 response and NEVER calls settle() again
       const replayRes = await fetch(quoteUrl, {
         headers: { 'PAYMENT-SIGNATURE': quoteProof.encodedHeader },
       });
-      expect(replayRes.status).toBe(402);
+      expect(replayRes.status).toBe(200);
+      expect(replayRes.headers.get('PAYMENT-RESPONSE')).toBe(qRes.headers.get('PAYMENT-RESPONSE'));
       const replayBody = (await replayRes.json()) as Record<string, unknown>;
-      expect(replayBody['reason']).toBe('reused_proof');
+      expect(replayBody).toEqual(qBody);
       expect(settleCount).toBe(1);
+
+      // Reusing the SAME proof with DIFFERENT parameters is rejected without settling
+      const mismatchRes = await fetch(
+        `${baseUrl}/quote?listPricePaise=12000&category=staples&dateType=use_by&expiryDate=2026-12-10`,
+        { headers: { 'PAYMENT-SIGNATURE': quoteProof.encodedHeader } },
+      );
+      expect(mismatchRes.status).toBe(409);
+      const mismatchBody = (await mismatchRes.json()) as Record<string, unknown>;
+      expect(mismatchBody['reason']).toBe('reused_proof');
+      expect(settleCount).toBe(1);
+
+      const coldChainMismatchRes = await fetch(`${quoteUrl}&shopColdChainApproved=true`, {
+        headers: { 'PAYMENT-SIGNATURE': quoteProof.encodedHeader },
+      });
+      expect(coldChainMismatchRes.status).toBe(409);
+      expect(settleCount).toBe(1);
+
+      // Stored proof row persisted the 200 status, response body, headers, and settlement tx reference
+      const storedProof = await pool.query<{
+        response_status: number;
+        response_body: Record<string, unknown>;
+        settlement_tx_id: string;
+      }>(
+        `SELECT response_status, response_body, settlement_tx_id FROM x402_payment_proofs WHERE tx_id = $1`,
+        [toMirrorTransactionId(quoteProof.txId)],
+      );
+      expect(storedProof.rows[0]?.response_status).toBe(200);
+      expect(storedProof.rows[0]?.response_body).toEqual(qBody);
+      expect(storedProof.rows[0]?.settlement_tx_id).toBe(toMirrorTransactionId(quoteProof.txId));
 
       // 2) Internal OUR_ACCOUNTS caller pays for /forecast
       const internalProof = await buildSignedUsdcPaymentHeaderAsync({
@@ -737,6 +810,75 @@ describe.skipIf(!TEST_DATABASE_URL)(
       } finally {
         hederaClient.close();
       }
+    });
+
+    it('settles concurrent duplicate /quote proofs exactly once and supports Idempotency-Key + x402 payment-identifier', async () => {
+      if (!pool) throw new Error('pool missing');
+
+      const beforeSettle = settleCount;
+      const concProof = await buildSignedUsdcPaymentHeaderAsync({
+        payerAccountId: outsideCallerAccount,
+        payerKey: outsideCallerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountUsdcUnits: 50_000n,
+      });
+
+      const concUrl = `${baseUrl}/quote?listPricePaise=8000&category=staples&dateType=best_before&expiryDate=2026-12-10`;
+      const [resA, resB] = await Promise.all([
+        fetch(concUrl, { headers: { 'PAYMENT-SIGNATURE': concProof.encodedHeader } }),
+        fetch(concUrl, { headers: { 'PAYMENT-SIGNATURE': concProof.encodedHeader } }),
+      ]);
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+      expect(settleCount - beforeSettle).toBe(1);
+
+      const bodyA = (await resA.json()) as Record<string, unknown>;
+      const bodyB = (await resB.json()) as Record<string, unknown>;
+      expect(bodyB).toEqual(bodyA);
+      expect(resB.headers.get('PAYMENT-RESPONSE')).toBe(resA.headers.get('PAYMENT-RESPONSE'));
+
+      // Idempotency-Key + payment-identifier extension test
+      const extProof = await buildSignedUsdcPaymentHeaderAsync({
+        payerAccountId: outsideCallerAccount,
+        payerKey: outsideCallerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountUsdcUnits: 50_000n,
+      });
+      const extId = 'pay_7d5d747be160e280504c099d984bcfe0';
+      const decodedExt = decodePaymentSignatureHeader(extProof.encodedHeader);
+      decodedExt.extensions = {
+        'payment-identifier': {
+          info: { required: false, id: extId },
+        },
+      };
+      const extUrl = `${baseUrl}/quote?listPricePaise=9000&category=bakery&dateType=best_before&expiryDate=2026-12-10`;
+      const firstExtRes = await fetch(extUrl, {
+        headers: {
+          'PAYMENT-SIGNATURE': encodePaymentSignatureHeader(decodedExt),
+          'Idempotency-Key': extId,
+        },
+      });
+      expect(firstExtRes.status).toBe(200);
+      expect(settleCount - beforeSettle).toBe(2);
+      const firstExtBody = (await firstExtRes.json()) as Record<string, unknown>;
+
+      // Retry with Idempotency-Key alone (even before resending payment header) returns stored 200
+      const idempReplay = await fetch(extUrl, {
+        headers: { 'Idempotency-Key': extId },
+      });
+      expect(idempReplay.status).toBe(200);
+      expect((await idempReplay.json()) as Record<string, unknown>).toEqual(firstExtBody);
+      expect(settleCount - beforeSettle).toBe(2);
+
+      // Same Idempotency-Key with different parameters is rejected with 409 Conflict
+      const idempConflict = await fetch(
+        `${baseUrl}/quote?listPricePaise=9500&category=bakery&dateType=best_before&expiryDate=2026-12-10`,
+        { headers: { 'Idempotency-Key': extId } },
+      );
+      expect(idempConflict.status).toBe(409);
+      expect(settleCount - beforeSettle).toBe(2);
     });
   },
 );

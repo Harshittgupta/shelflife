@@ -181,9 +181,10 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
     // Re-running migrateUp is a no-op
     expect(await migrateUp(pools.writePool)).toEqual([]);
 
-    // Down reverts 0008..0001 and removes all 16 tables
-    const reverted = await migrateDown(pools.writePool, 8);
+    // Down reverts 0009..0001 and removes all tables
+    const reverted = await migrateDown(pools.writePool, 9);
     expect(reverted).toEqual([
+      '0009_x402_idempotent_replay',
       '0008_shop_onboarding',
       '0007_market_snapshot_ts',
       '0006_market_agent_state',
@@ -212,6 +213,7 @@ describe.skipIf(!TEST_DATABASE_URL)('postgres schema, outbox & idempotency (inte
       '0006_market_agent_state',
       '0007_market_snapshot_ts',
       '0008_shop_onboarding',
+      '0009_x402_idempotent_replay',
     ]);
   });
 
