@@ -14,7 +14,7 @@ Autonomous Hedera and ENSv2 agents clearing near-expiry kirana stock with determ
 - **Shop PWA:** https://shelflife-w5uc.onrender.com/shop
 - **Buyer portal:** https://shelflife-w5uc.onrender.com/buyer
 - **GitHub repo:** https://github.com/Harshittgupta/shelflife
-- **Demo video:** TODO (<= 5 minutes from live HashScan & ENS data)
+- **Demo video:** https://youtu.be/KMVoMqdqDg4
 
 ## Project description
 

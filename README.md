@@ -4,7 +4,7 @@ AI agents that clear near-expiry stock from neighbourhood kirana shops before it
 
 Built from scratch at **ETHGlobal Agentic Markets** (Classic track) · Hedera testnet (`hedera:testnet`) · ENS on Sepolia (`chainId: 11155111`)
 
-- **Demo video:** TODO (<= 5 minutes)
+- **Demo video:** https://youtu.be/KMVoMqdqDg4
 - **Live dashboard:** https://shelflife-w5uc.onrender.com
 - **Shop PWA:** https://shelflife-w5uc.onrender.com/shop
 - **Buyer portal:** https://shelflife-w5uc.onrender.com/buyer
