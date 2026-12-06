@@ -267,7 +267,7 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 - **Pay-To Account:** `0.0.11727234` (Hedera testnet; external counterparty — **not** in `OUR_ACCOUNTS`, so incoming payments from `0.0.11727234` count as outside revenue)
 - **Protocol & Price:** `x402Version: 2`, `scheme: "exact"`, `network: "hedera:testnet"`, `1 HBAR` (`100,000,000` tinybars, `asset: "0.0.0"`) per test, settled through the shopper service's own facilitator (client built with `@x402/fetch` + `@x402/core/client` + `@x402/hedera`).
 - **Signer Guardrail:** `0.0.11727234` is allow-listed in `HederaSigner` **only for HBAR (`0.0.0`)** with a strict **per-call cap of `1 HBAR` (`100,000,000` tinybars)**.
-- **Date recorded:** 2026-12-06 (live HTTP call held until deployment of `shopper-service-xi.vercel.app` is confirmed by project owner).
+- **Date recorded:** 2026-12-06 (live execution completed against `https://shelflife-w5uc.onrender.com`; see §12).
 
 ---
 
@@ -281,3 +281,20 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
   - `current_rate`: `cent_equivalent: 159707`, `hbar_equivalent: 30000`, `expiration_time: 1796526000` (`1 HBAR = 5.323567 USD cents = $0.053236 USD`).
   - Target `$0.05 USD` (`5` USD cents): `round(5 * 10^8 * 30000 / 159707) = 93,921,995 tinybars` (`~94,000,000` tinybars = `0.94 HBAR`).
   - `QUOTE_PRICE_TINYBARS` defaults/is configured to `94000000` (`94_000_000n` tinybars) and `apps/api/src/main.ts` converts live from `/api/v1/network/exchangerate` (`usdCentsToTinybars(5, rate)`) when `QUOTE_PRICE_TINYBARS` is unset.
+
+---
+
+## 12. Live Render Deployment, Self-Test & Shopper Audit Transactions
+
+- **Date verified:** 2026-12-06
+- **Live Render URL:** `https://shelflife-w5uc.onrender.com`
+  - `GET /health` -> `200 OK` (`{"ok":true,"service":"shelflife-api","network":"testnet"}`)
+- **Internal HBAR x402 Self-Test (`pnpm x402:self-test https://shelflife-w5uc.onrender.com`):**
+  - Target: `GET https://shelflife-w5uc.onrender.com/quote?listPricePaise=10000&category=staples&dateType=best_before&expiryDate=2026-12-09` -> `200 OK`
+  - Payer: `0.0.11747967` (`BUYER_AGENT_ACCOUNT_ID`, in `OUR_ACCOUNTS` -> tagged `isInternal: true` and excluded from revenue) -> paid `94,000,000` tinybars (`0.94 HBAR`) to `0.0.11747969`, feePayer `0.0.7162784`
+  - Transaction: `0.0.7162784-1796533847-680819947` — [HashScan](https://hashscan.io/testnet/transaction/0.0.7162784-1796533847-680819947)
+- **Live External Shopper Audit (`https://shopper-service-xi.vercel.app/test`):**
+  - Market agent `0.0.11747969` paid `100,000,000` tinybars (`1 HBAR`) to `0.0.11727234`: `0.0.11727236-1796534320-953428010` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11727236-1796534320-953428010)
+  - Shopper test probes to Render `/quote`: `0.0.7162784-1796534319-704760694` & `0.0.7162784-1796534328-293482587`
+  - Verdict: `doubleChargeDetected: false`, `outcome: "keep_x402_sales_open"` (`salesPaused: false`)
+  - HCS `agent-decisions` record (`0.0.11748090`, sequence `1`): `0.0.11747969-1796534453-795212537` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796534453-795212537)

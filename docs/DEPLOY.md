@@ -13,7 +13,7 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 
 ## Environment Variables to Set in Render (Names Only)
 
-Every variable below is declared with `sync: false` in `render.yaml` and must never be committed with values.
+`NODE_VERSION` is pinned in `render.yaml` (`20`) to match CI and Render's build environment (`pnpm install --frozen-lockfile && pnpm -r build`, no `corepack enable`). Every variable below is declared with `sync: false` in `render.yaml` and must never be committed with values.
 
 ### Secrets (Private Keys & API Keys — keep confidential)
 

@@ -23,6 +23,7 @@ import {
   SHOPPER_SERVICE_ACCOUNT_ID,
   SHOPPER_SERVICE_MAX_TINYBARS,
   TESTNET_USDC_TOKEN_ID,
+  assertNoPiiPayload,
   summarizeRevenueAndCosts,
   toMirrorTransactionId,
   type MirrorTransaction,
@@ -634,7 +635,7 @@ describe.skipIf(!TEST_DATABASE_URL)(
         expect(callCount).toBe(2); // Initial 402 + @x402/fetch signed retry
         expect(audit.doubleChargeDetected).toBe(true);
         expect(audit.salesPaused).toBe(true);
-        expect(audit.paymentTxId).toBe('0.0.11747969@1796501000.000000001');
+        expect(audit.paymentTxId).toBe('0.0.11747969-1796501000-000000001');
 
         // Verify agent_decisions row + agent-decisions outbox event
         const decisionRes = await pool.query<{ tool_call: string; outcome: string }>(
@@ -648,6 +649,9 @@ describe.skipIf(!TEST_DATABASE_URL)(
         );
         expect(decisionOutbox.rows[0]?.payload['doubleChargeDetected']).toBe(true);
         expect(decisionOutbox.rows[0]?.payload['reason']).toContain('charged twice');
+        expect(() => {
+          assertNoPiiPayload(decisionOutbox.rows[0]?.payload ?? {});
+        }).not.toThrow();
 
         // Verify BOTH /quote and /forecast now return 503 while paused
         const pausedQuote = await fetch(

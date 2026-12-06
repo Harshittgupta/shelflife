@@ -7,6 +7,7 @@ import {
   SHOPPER_SERVICE_ACCOUNT_ID,
   SHOPPER_SERVICE_MAX_TINYBARS,
   createStandardHederaX402Fetch,
+  toMirrorTransactionId,
   type PaidAgentRole,
 } from '@shelflife/hedera';
 import type { Pool } from 'pg';
@@ -96,7 +97,7 @@ export async function runShopperDoubleChargeAudit(input: {
   if (paymentResponseHdr) {
     try {
       const settled = decodePaymentResponseHeader(paymentResponseHdr);
-      paymentTxId = settled.transaction || null;
+      paymentTxId = settled.transaction ? toMirrorTransactionId(settled.transaction) : null;
     } catch {
       paymentTxId = null;
     }

@@ -9,10 +9,12 @@ services:
     name: shelflife
     runtime: node
     plan: free
-    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm -r build
+    buildCommand: pnpm install --frozen-lockfile && pnpm -r build
     startCommand: pnpm db:migrate && pnpm start
     healthCheckPath: /health
     envVars:
+      - key: NODE_VERSION
+        value: '20'
       - key: DATABASE_URL
         fromDatabase:
           name: shelflife-db
