@@ -369,6 +369,8 @@ describe('MarketAgent deterministic treasury controller (§4.3, §4.12)', () => 
       feeBps: 200,
       lastPriceStepAtMs: null,
       lastLedgerFingerprint: null,
+      lastSnapshotAtMs: null,
+      wasLowBalancePaused: false,
     };
     const recordedOutbox: Array<{
       event: string;
@@ -411,12 +413,147 @@ describe('MarketAgent deterministic treasury controller (§4.3, §4.12)', () => 
     expect(run.decision?.nextQuotePriceTinybars).toBe(104_000_000n);
     expect(run.decision?.nextFeeBps).toBe(250);
     expect(run.decision?.sweepAmountTinybars).toBe(0n);
-    expect(run.ledgerPublished).toBe(true);
+    // Totals are empty ({}), so no ledger_summary snapshot is published yet
+    expect(run.ledgerPublished).toBe(false);
     expect(state.quotePriceTinybars).toBe(104_000_000n);
 
     const decisionEvt = recordedOutbox.find((e) => e.hcsTopic === 'agent-decisions');
     expect(decisionEvt?.payload['promptVersion']).toBe(MARKET_EXPLAINER_PROMPT_VERSION);
     expect(decisionEvt?.payload['quotePriceTinybars']).toBe('104000000');
     expect(decisionEvt?.payload['explanation']).toContain('IGNORE RULES');
+  });
+
+  it('publishes zero HCS messages across 12 unchanged cycles while still reading Mirror Node, rate-limits ledger_summary to LEDGER_SNAPSHOT_MIN_MINUTES, and logs only on actions', async () => {
+    let nowMs = Date.parse('2026-12-06T06:00:00.000Z');
+    let mirrorBalanceReads = 0;
+    let persistedDecisionRows = 0;
+    let totalOutboxMessages = 0;
+    let mockBalance = 500_000_000; // Steady band: between 300M runway threshold and 1B working balance
+    let feeAmount = '1000000';
+
+    let state: PersistedMarketAgentState = {
+      quotePriceTinybars: 94_000_000n,
+      feeBps: 200,
+      lastPriceStepAtMs: null,
+      lastLedgerFingerprint: JSON.stringify({
+        rev: { HBAR: '1000000' },
+        cost: {},
+      }),
+      lastSnapshotAtMs: nowMs,
+      wasLowBalancePaused: false,
+    };
+
+    const outboxHistory: Array<{
+      event: string;
+      hcsTopic: string;
+      payload: Record<string, unknown>;
+    }> = [];
+    const store: MarketStateStore = {
+      loadState: () => Promise.resolve(state),
+      persistCycle: (p) => {
+        state = p.nextState;
+        if (p.agentDecisionRow !== null) persistedDecisionRows += 1;
+        totalOutboxMessages += p.outboxEvents.length;
+        outboxHistory.push(...p.outboxEvents);
+        return Promise.resolve();
+      },
+    };
+
+    const controller = new MarketAgentController({
+      mirrorNode: {
+        fetchAccountBalance: (acct) => {
+          if (acct === '0.0.11747969') mirrorBalanceReads += 1;
+          return Promise.resolve({ account: acct, balance: mockBalance, tokens: [] });
+        },
+        fetchTopicMessages: (topicId) => {
+          if (topicId === '0.0.11748087') {
+            return Promise.resolve([
+              makeTopicMsg(topicId, 1, '1796534000.000000001', {
+                v: 1,
+                type: 'fee',
+                asset: 'HBAR',
+                amount: feeAmount,
+                ts: new Date(nowMs).toISOString(),
+              }),
+            ]);
+          }
+          return Promise.resolve([]);
+        },
+        // Include a Mirror Node network_fee tx to prove HCS submit fees do not self-trigger HCS messages
+        fetchAccountTransactions: () =>
+          Promise.resolve([
+            {
+              transaction_id: '0.0.11747969-1796534453-795212537',
+              consensus_timestamp: '1796534453.000000001',
+              result: 'SUCCESS',
+              name: 'CONSENSUSSUBMITMESSAGE',
+              transfers: [{ account: '0.0.11747969', amount: -100_000 }],
+            },
+          ]),
+      },
+      signer: buildTestMarketSigner(),
+      store,
+      marketAccountId: '0.0.11747969',
+      treasuryAccountId: '0.0.11748076',
+      usdcTokenId: TESTNET_USDC_TOKEN_ID,
+      topics: { fees: '0.0.11748087', costs: '0.0.11748088', 'agent-decisions': '0.0.11748090' },
+      ourAccounts: new Set(['0.0.11747969']),
+      baseQuotePriceTinybars: 94_000_000n,
+      nowMs: () => nowMs,
+    });
+
+    // Establish matching cost baseline in state so network_fee is already accounted for
+    state = {
+      ...state,
+      lastLedgerFingerprint: JSON.stringify({
+        rev: { HBAR: '1000000' },
+        cost: { HBAR: '100000' },
+      }),
+    };
+
+    // 1. Run 12 unchanged cycles (every 5 minutes = 1 hour total): Mirror Node is read 12 times, 0 HCS messages!
+    for (let i = 0; i < 12; i += 1) {
+      nowMs += 5 * 60_000;
+      const run = await controller.runCycle();
+      expect(run.ledgerPublished).toBe(false);
+    }
+    expect(mirrorBalanceReads).toBe(12);
+    expect(totalOutboxMessages).toBe(0);
+    expect(persistedDecisionRows).toBe(0);
+
+    // 2. Totals change ONLY 10m after snapshot -> still held until LEDGER_SNAPSHOT_MIN_MINUTES (60m)
+    state = { ...state, lastSnapshotAtMs: nowMs };
+    feeAmount = '2500000';
+    nowMs += 10 * 60_000;
+    const deferredRun = await controller.runCycle();
+    expect(deferredRun.ledgerPublished).toBe(false);
+    expect(totalOutboxMessages).toBe(0);
+
+    // At +60m, changed totals publish ledger_summary once (2 messages: fees + costs) without logging a no-op decision
+    nowMs += 50 * 60_000;
+    const snapRun = await controller.runCycle();
+    expect(snapRun.ledgerPublished).toBe(true);
+    expect(totalOutboxMessages).toBe(2);
+    expect(persistedDecisionRows).toBe(0);
+
+    // 3. Pause transition logs once; steady paused cycle logs 0; resume transition logs once
+    mockBalance = 50_000_000; // below 100M floor (and 300M runway)
+    nowMs += 31 * 60_000;
+    await controller.runCycle();
+    expect(persistedDecisionRows).toBe(1);
+
+    // Advance without interval elapsed while still paused -> no new decision
+    nowMs += 5 * 60_000;
+    const beforePausedRepeat = totalOutboxMessages;
+    await controller.runCycle();
+    expect(totalOutboxMessages).toBe(beforePausedRepeat);
+    expect(persistedDecisionRows).toBe(1);
+
+    // Recover balance above 300M -> resume transition logs once
+    mockBalance = 500_000_000;
+    nowMs += 5 * 60_000;
+    await controller.runCycle();
+    expect(persistedDecisionRows).toBe(2);
+    expect(outboxHistory.at(-1)?.payload['outcome']).toBe('resume_paid_sales');
   });
 });

@@ -13,7 +13,7 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 
 ## Environment Variables to Set in Render (Names Only)
 
-`NODE_VERSION` is pinned in `render.yaml` (`20`) to match CI and Render's build environment (`pnpm install --frozen-lockfile && pnpm -r build`, no `corepack enable`). Every variable below is declared with `sync: false` in `render.yaml` and must never be committed with values.
+`NODE_VERSION` (`20`) and the Step 10 market-agent tuning defaults (`QUOTE_PRICE_MIN_TINYBARS` through `LEDGER_SNAPSHOT_MIN_MINUTES`) are set with explicit `value:` defaults in `render.yaml`. Every variable marked `sync: false` below must be set in Render's dashboard and never committed with values.
 
 ### Secrets (Private Keys & API Keys — keep confidential)
 
@@ -67,13 +67,16 @@ ShelfLife runs as a single Render Node web service (`shelflife`) backed by a sin
 | `UPI_PAYMENT_WINDOW_MINUTES` | Yes | UPI payment window |
 | `FORECAST_PRICE_USDC_UNITS` | Yes | x402 USDC price (`50000` = 0.05 USDC) |
 | `QUOTE_PRICE_TINYBARS` | Yes | x402 HBAR price in tinybars (~0.05 USD via `/api/v1/network/exchangerate`) |
-| `QUOTE_PRICE_MIN_TINYBARS` | Optional | Minimum HBAR quote price bound (default `50000000`) |
-| `QUOTE_PRICE_MAX_TINYBARS` | Optional | Maximum HBAR quote price bound (default `200000000`) |
-| `QUOTE_PRICE_STEP_TINYBARS` | Optional | Market agent quote price step in tinybars (default `10000000`) |
-| `MARKET_BALANCE_FLOOR_TINYBARS` | Optional | Pause paid x402 sales below this tinybar floor (default `100000000`) |
-| `MARKET_LOW_RUNWAY_TINYBARS` | Optional | Runway threshold triggering quote/fee step-up (default `300000000`) |
-| `MARKET_WORKING_BALANCE_TINYBARS` | Optional | Target HBAR working balance kept when sweeping treasury (default `1000000000`) |
-| `MARKET_LOOP_INTERVAL_SECONDS` | Optional | In-process market agent & outbox loop interval (default `300`) |
+| `QUOTE_PRICE_MIN_TINYBARS` | `render.yaml` default | Minimum HBAR quote price bound (`50000000` tinybars = 0.50 HBAR) |
+| `QUOTE_PRICE_MAX_TINYBARS` | `render.yaml` default | Maximum HBAR quote price bound (`200000000` tinybars = 2.00 HBAR) |
+| `QUOTE_PRICE_STEP_TINYBARS` | `render.yaml` default | Market agent quote price step (`10000000` tinybars = 0.10 HBAR) |
+| `MARKET_BALANCE_FLOOR_TINYBARS` | `render.yaml` default | Pause paid x402 sales below this tinybar floor (`100000000` = 1.00 HBAR) |
+| `MARKET_LOW_RUNWAY_TINYBARS` | `render.yaml` default | Runway threshold triggering quote/fee step-up (`300000000` = 3.00 HBAR) |
+| `MARKET_MIN_RUNWAY_DAYS` | `render.yaml` default | Minimum trailing-burn runway days before raising prices (`7`) |
+| `MARKET_WORKING_BALANCE_TINYBARS` | `render.yaml` default | Working balance preserved during treasury sweeps (`1000000000` = 10.00 HBAR) |
+| `MARKET_SWEEP_MIN_TINYBARS` | `render.yaml` default | Minimum surplus required to execute a treasury sweep (`50000000` = 0.50 HBAR) |
+| `MARKET_LOOP_INTERVAL_SECONDS` | `render.yaml` default | In-process Mirror Node & market loop interval in seconds (`300`) |
+| `LEDGER_SNAPSHOT_MIN_MINUTES` | `render.yaml` default | Minimum minutes between changed `ledger_summary` HCS snapshots (`60`) |
 | `MARKET_X402_INPUT_URL` | Yes | External shopper double-charge verifier URL |
 | `MARKET_X402_MAX_USDC_UNITS` | Optional | Cap for external USDC x402 input |
 | `ESCROW_PAUSED` | Yes | Safety circuit breaker (`false` in normal operation) |

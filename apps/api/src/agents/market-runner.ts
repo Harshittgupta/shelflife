@@ -55,11 +55,20 @@ export class PgMarketStateStore implements MarketStateStore {
       fee_bps: number;
       last_price_step_at: Date | string | null;
       last_ledger_fingerprint: string | null;
+      last_snapshot_at: Date | string | null;
     }>(
-      `SELECT quote_price_tinybars::text, fee_bps, last_price_step_at, last_ledger_fingerprint
+      `SELECT quote_price_tinybars::text, fee_bps, last_price_step_at, last_ledger_fingerprint, last_snapshot_at
          FROM market_agent_state
         WHERE id = 'default'`,
     );
+    const salesRes = await this.readPool.query<{ paused: boolean; pause_reason: string | null }>(
+      `SELECT paused, pause_reason FROM x402_sales_state WHERE id = 'default'`,
+    );
+    const salesRow = salesRes.rows[0];
+    const wasLowBalancePaused = Boolean(
+      salesRow?.paused && salesRow.pause_reason?.startsWith('Market agent low balance'),
+    );
+
     const row = res.rows[0];
     if (!row) {
       return {
@@ -67,6 +76,8 @@ export class PgMarketStateStore implements MarketStateStore {
         feeBps: defaults.feeBps,
         lastPriceStepAtMs: null,
         lastLedgerFingerprint: null,
+        lastSnapshotAtMs: null,
+        wasLowBalancePaused,
       };
     }
 
@@ -77,6 +88,13 @@ export class PgMarketStateStore implements MarketStateStore {
           ? Date.parse(row.last_price_step_at)
           : NaN;
 
+    const parsedSnapMs =
+      row.last_snapshot_at instanceof Date
+        ? row.last_snapshot_at.getTime()
+        : typeof row.last_snapshot_at === 'string'
+          ? Date.parse(row.last_snapshot_at)
+          : NaN;
+
     return {
       quotePriceTinybars: row.quote_price_tinybars
         ? BigInt(row.quote_price_tinybars)
@@ -84,6 +102,8 @@ export class PgMarketStateStore implements MarketStateStore {
       feeBps: row.fee_bps,
       lastPriceStepAtMs: Number.isFinite(parsedStepMs) ? parsedStepMs : null,
       lastLedgerFingerprint: row.last_ledger_fingerprint,
+      lastSnapshotAtMs: Number.isFinite(parsedSnapMs) ? parsedSnapMs : null,
+      wasLowBalancePaused,
     };
   }
 
@@ -97,7 +117,7 @@ export class PgMarketStateStore implements MarketStateStore {
       inputsHash: string;
       toolCall: string;
       outcome: string;
-    };
+    } | null;
     outboxEvents: ReadonlyArray<{
       event: string;
       hcsTopic: string;
@@ -109,19 +129,24 @@ export class PgMarketStateStore implements MarketStateStore {
       params.nextState.lastPriceStepAtMs !== null
         ? new Date(params.nextState.lastPriceStepAtMs).toISOString()
         : null;
+    const lastSnapshotIso =
+      params.nextState.lastSnapshotAtMs !== undefined && params.nextState.lastSnapshotAtMs !== null
+        ? new Date(params.nextState.lastSnapshotAtMs).toISOString()
+        : null;
     const nowIso = new Date(params.nowMs).toISOString();
 
     await withOutboxTransaction(this.writePool, async ({ client, enqueueOutbox }) => {
       await client.query(
         `INSERT INTO market_agent_state (
-           id, quote_price_tinybars, fee_bps, last_price_step_at, last_ledger_fingerprint, last_cycle_at, updated_at
+           id, quote_price_tinybars, fee_bps, last_price_step_at, last_ledger_fingerprint, last_snapshot_at, last_cycle_at, updated_at
          )
-         VALUES ('default', $1, $2, $3::timestamptz, $4, $5::timestamptz, now())
+         VALUES ('default', $1, $2, $3::timestamptz, $4, $5::timestamptz, $6::timestamptz, now())
          ON CONFLICT (id) DO UPDATE
            SET quote_price_tinybars = EXCLUDED.quote_price_tinybars,
                fee_bps = EXCLUDED.fee_bps,
                last_price_step_at = EXCLUDED.last_price_step_at,
                last_ledger_fingerprint = EXCLUDED.last_ledger_fingerprint,
+               last_snapshot_at = EXCLUDED.last_snapshot_at,
                last_cycle_at = EXCLUDED.last_cycle_at,
                updated_at = now()`,
         [
@@ -129,6 +154,7 @@ export class PgMarketStateStore implements MarketStateStore {
           params.nextState.feeBps,
           lastStepIso,
           params.nextState.lastLedgerFingerprint,
+          lastSnapshotIso,
           nowIso,
         ],
       );
@@ -156,18 +182,20 @@ export class PgMarketStateStore implements MarketStateStore {
         );
       }
 
-      await client.query(
-        `INSERT INTO agent_decisions (agent, prompt_version, inputs_hash, tool_call, outcome, ts)
-         VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
-        [
-          params.agentDecisionRow.agent,
-          params.agentDecisionRow.promptVersion,
-          params.agentDecisionRow.inputsHash,
-          params.agentDecisionRow.toolCall,
-          params.agentDecisionRow.outcome,
-          nowIso,
-        ],
-      );
+      if (params.agentDecisionRow) {
+        await client.query(
+          `INSERT INTO agent_decisions (agent, prompt_version, inputs_hash, tool_call, outcome, ts)
+           VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
+          [
+            params.agentDecisionRow.agent,
+            params.agentDecisionRow.promptVersion,
+            params.agentDecisionRow.inputsHash,
+            params.agentDecisionRow.toolCall,
+            params.agentDecisionRow.outcome,
+            nowIso,
+          ],
+        );
+      }
 
       for (const evt of params.outboxEvents) {
         enqueueOutbox(evt);
@@ -275,6 +303,11 @@ export function resolveMarketAgentBoundsFromEnv(
     ),
     sweepFeeReserveTinybars: DEFAULT_MARKET_AGENT_BOUNDS.sweepFeeReserveTinybars,
     perTxMaxTinybars: bigOr('PER_TX_MAX_TINYBARS', DEFAULT_MARKET_AGENT_BOUNDS.perTxMaxTinybars),
+    snapshotMinIntervalMs:
+      numOr(
+        'LEDGER_SNAPSHOT_MIN_MINUTES',
+        Math.round((DEFAULT_MARKET_AGENT_BOUNDS.snapshotMinIntervalMs ?? 60 * 60_000) / 60_000),
+      ) * 60_000,
   };
 }
 

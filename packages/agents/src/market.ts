@@ -32,6 +32,7 @@ export interface MarketAgentBounds {
   minSweepTinybars: bigint;
   sweepFeeReserveTinybars: bigint;
   perTxMaxTinybars: bigint;
+  snapshotMinIntervalMs?: number | undefined;
 }
 
 export const DEFAULT_MARKET_AGENT_BOUNDS: MarketAgentBounds = {
@@ -50,6 +51,7 @@ export const DEFAULT_MARKET_AGENT_BOUNDS: MarketAgentBounds = {
   minSweepTinybars: 50_000_000n, // 0.50 HBAR
   sweepFeeReserveTinybars: 500_000n, // 0.005 HBAR tx fee headroom
   perTxMaxTinybars: 1_000_000_000n, // 10.00 HBAR per tx cap
+  snapshotMinIntervalMs: 60 * 60_000, // LEDGER_SNAPSHOT_MIN_MINUTES=60
 };
 
 export interface MarketDecisionInput {
@@ -256,6 +258,8 @@ export interface PersistedMarketAgentState {
   feeBps: number;
   lastPriceStepAtMs: number | null;
   lastLedgerFingerprint: string | null;
+  lastSnapshotAtMs?: number | null | undefined;
+  wasLowBalancePaused?: boolean | undefined;
 }
 
 export interface MarketOutboxEnqueue {
@@ -279,7 +283,7 @@ export interface MarketStateStore {
       inputsHash: string;
       toolCall: string;
       outcome: string;
-    };
+    } | null;
     outboxEvents: readonly MarketOutboxEnqueue[];
     nowMs: number;
   }) => Promise<void>;
@@ -429,27 +433,17 @@ export class MarketAgentController {
         });
       }
 
-      const explainFn = this.cfg.llmGenerate ?? explainMarketDecision;
-      const explanation = await explainFn({
-        config: this.cfg.llmConfig ?? {},
-        decision: {
-          outcome: decision.outcome,
-          actions: [decision.toolCall],
-          balanceTinybars: ledger.balanceTinybars.toString(),
-          trailingRevenueTinybars: (ledger.trailingRevenueByAsset['HBAR'] ?? 0n).toString(),
-          trailingCostsTinybars: (ledger.trailingCostsByAsset['HBAR'] ?? 0n).toString(),
-          quotePriceTinybars: decision.nextQuotePriceTinybars.toString(),
-          feeBps: decision.nextFeeBps,
-          sweepAmountTinybars: decision.sweepAmountTinybars.toString(),
-          salesPaused: decision.pausePaidSales,
-          reason: decision.reason,
-        },
-      });
+      const wasPaused = state.wasLowBalancePaused ?? false;
+      const pauseTransition = decision.pausePaidSales !== wasPaused;
+      const resumedFromPause = wasPaused && !decision.pausePaidSales;
+      const actionTaken =
+        decision.priceRaised || pauseTransition || decision.sweepAmountTinybars > 0n;
 
       const outboxEvents: MarketOutboxEnqueue[] = [];
 
-      // Record newly observed Mirror Node costs (network fees / shopper tests / escrow create) once
+      // Log material Mirror Node external/escrow costs not yet in HCS (never self-trigger on HCS submit fees)
       for (const uc of ledger.unloggedCosts) {
+        if (uc.category === 'network_fee') continue;
         outboxEvents.push({
           event: 'market_cost_observed',
           hcsTopic: 'costs',
@@ -468,16 +462,21 @@ export class MarketAgentController {
 
       const revenueSer = serializeAssetMap(ledger.trailingRevenueByAsset);
       const costsSer = serializeAssetMap(ledger.trailingCostsByAsset);
-      const fingerprint = JSON.stringify({
-        balance: ledger.balanceTinybars.toString(),
+      const totalsFingerprint = JSON.stringify({
         rev: revenueSer,
         cost: costsSer,
-        quote: decision.nextQuotePriceTinybars.toString(),
-        feeBps: decision.nextFeeBps,
       });
+      const baselineFingerprint =
+        state.lastLedgerFingerprint ?? JSON.stringify({ rev: {}, cost: {} });
+      const totalsChanged = totalsFingerprint !== baselineFingerprint;
+      const snapshotMinIntervalMs = this.bounds.snapshotMinIntervalMs ?? 60 * 60_000;
+      const snapshotIntervalElapsed =
+        state.lastSnapshotAtMs === undefined ||
+        state.lastSnapshotAtMs === null ||
+        nowMs - state.lastSnapshotAtMs >= snapshotMinIntervalMs;
 
       const shouldPublishLedger =
-        this.cfg.publishEveryCycle === true || fingerprint !== state.lastLedgerFingerprint;
+        this.cfg.publishEveryCycle === true || (totalsChanged && snapshotIntervalElapsed);
 
       if (shouldPublishLedger) {
         outboxEvents.push({
@@ -514,49 +513,91 @@ export class MarketAgentController {
         });
       }
 
-      // Log every controller cycle decision to agent_decisions + agent-decisions topic (§4.3, §4.12)
-      outboxEvents.push({
-        event: 'agent_decision',
-        hcsTopic: 'agent-decisions',
-        payload: {
-          v: 1,
-          type: 'agent_decision',
-          event: 'market_treasury_cycle',
+      let explanation: string | null = null;
+      let loggedDecisionRow: {
+        agent: string;
+        promptVersion: string;
+        inputsHash: string;
+        toolCall: string;
+        outcome: string;
+      } | null = null;
+
+      // Only log to agent_decisions and agent-decisions HCS topic when an action actually occurs
+      if (actionTaken) {
+        const loggedOutcome =
+          resumedFromPause && decision.outcome === 'steady'
+            ? 'resume_paid_sales'
+            : decision.outcome;
+        const loggedReason = resumedFromPause
+          ? `Balance ${ledger.balanceTinybars.toString()} tinybars recovered above floor; resuming paid sales`
+          : decision.reason;
+
+        const explainFn = this.cfg.llmGenerate ?? explainMarketDecision;
+        explanation = await explainFn({
+          config: this.cfg.llmConfig ?? {},
+          decision: {
+            outcome: loggedOutcome,
+            actions: [decision.toolCall],
+            balanceTinybars: ledger.balanceTinybars.toString(),
+            trailingRevenueTinybars: (ledger.trailingRevenueByAsset['HBAR'] ?? 0n).toString(),
+            trailingCostsTinybars: (ledger.trailingCostsByAsset['HBAR'] ?? 0n).toString(),
+            quotePriceTinybars: decision.nextQuotePriceTinybars.toString(),
+            feeBps: decision.nextFeeBps,
+            sweepAmountTinybars: decision.sweepAmountTinybars.toString(),
+            salesPaused: decision.pausePaidSales,
+            reason: loggedReason,
+          },
+        });
+
+        loggedDecisionRow = {
           agent: 'market',
           promptVersion: MARKET_EXPLAINER_PROMPT_VERSION,
           inputsHash: decision.inputsHash,
           toolCall: decision.toolCall,
-          outcome: decision.outcome,
-          balanceTinybars: ledger.balanceTinybars.toString(),
-          trailingRevenueByAsset: revenueSer,
-          trailingCostsByAsset: costsSer,
-          quotePriceTinybars: decision.nextQuotePriceTinybars.toString(),
-          feeBps: decision.nextFeeBps,
-          salesPaused: decision.pausePaidSales,
-          sweepTinybars: decision.sweepAmountTinybars.toString(),
-          ...(sweepTxId ? { txRef: sweepTxId } : {}),
-          ...(explanation ? { explanation } : {}),
-          reason: decision.reason,
-          ts,
-        },
-      });
+          outcome: loggedOutcome,
+        };
+
+        outboxEvents.push({
+          event: 'agent_decision',
+          hcsTopic: 'agent-decisions',
+          payload: {
+            v: 1,
+            type: 'agent_decision',
+            event: 'market_treasury_cycle',
+            agent: 'market',
+            promptVersion: MARKET_EXPLAINER_PROMPT_VERSION,
+            inputsHash: decision.inputsHash,
+            toolCall: decision.toolCall,
+            outcome: loggedOutcome,
+            balanceTinybars: ledger.balanceTinybars.toString(),
+            trailingRevenueByAsset: revenueSer,
+            trailingCostsByAsset: costsSer,
+            quotePriceTinybars: decision.nextQuotePriceTinybars.toString(),
+            feeBps: decision.nextFeeBps,
+            salesPaused: decision.pausePaidSales,
+            sweepTinybars: decision.sweepAmountTinybars.toString(),
+            ...(sweepTxId ? { txRef: sweepTxId } : {}),
+            ...(explanation ? { explanation } : {}),
+            reason: loggedReason,
+            ts,
+          },
+        });
+      }
 
       await this.cfg.store.persistCycle({
         nextState: {
           quotePriceTinybars: decision.nextQuotePriceTinybars,
           feeBps: decision.nextFeeBps,
           lastPriceStepAtMs: decision.nextLastPriceStepAtMs,
-          lastLedgerFingerprint: shouldPublishLedger ? fingerprint : state.lastLedgerFingerprint,
+          lastLedgerFingerprint: shouldPublishLedger
+            ? totalsFingerprint
+            : (state.lastLedgerFingerprint ?? null),
+          lastSnapshotAtMs: shouldPublishLedger ? nowMs : (state.lastSnapshotAtMs ?? null),
+          wasLowBalancePaused: decision.pausePaidSales,
         },
         pausePaidSales: decision.pausePaidSales,
         pauseReason: decision.pausePaidSales ? decision.reason : null,
-        agentDecisionRow: {
-          agent: 'market',
-          promptVersion: MARKET_EXPLAINER_PROMPT_VERSION,
-          inputsHash: decision.inputsHash,
-          toolCall: decision.toolCall,
-          outcome: decision.outcome,
-        },
+        agentDecisionRow: loggedDecisionRow,
         outboxEvents,
         nowMs,
       });

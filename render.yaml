@@ -101,6 +101,26 @@ services:
         sync: false
       - key: QUOTE_PRICE_TINYBARS
         sync: false
+      - key: QUOTE_PRICE_MIN_TINYBARS
+        value: '50000000'
+      - key: QUOTE_PRICE_MAX_TINYBARS
+        value: '200000000'
+      - key: QUOTE_PRICE_STEP_TINYBARS
+        value: '10000000'
+      - key: MARKET_BALANCE_FLOOR_TINYBARS
+        value: '100000000'
+      - key: MARKET_LOW_RUNWAY_TINYBARS
+        value: '300000000'
+      - key: MARKET_MIN_RUNWAY_DAYS
+        value: '7'
+      - key: MARKET_WORKING_BALANCE_TINYBARS
+        value: '1000000000'
+      - key: MARKET_SWEEP_MIN_TINYBARS
+        value: '50000000'
+      - key: MARKET_LOOP_INTERVAL_SECONDS
+        value: '300'
+      - key: LEDGER_SNAPSHOT_MIN_MINUTES
+        value: '60'
       - key: MARKET_X402_INPUT_URL
         sync: false
       - key: MARKET_X402_MAX_USDC_UNITS
