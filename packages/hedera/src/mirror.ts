@@ -1,5 +1,7 @@
 export const DEFAULT_TESTNET_MIRROR_NODE_URL = 'https://testnet.mirrornode.hedera.com';
 
+export const TINYBARS_PER_HBAR = 100_000_000n;
+
 export interface MirrorTopicMessage {
   consensus_timestamp: string;
   message: string;
@@ -52,6 +54,18 @@ export function toMirrorTransactionId(transactionId: string): string {
   const payer = trimmed.slice(0, atIdx);
   const rest = trimmed.slice(atIdx + 1).replace('.', '-');
   return `${payer}-${rest}`;
+}
+
+/**
+ * Convert positive USD cents (e.g. `5` for $0.05) to integer tinybars using Mirror Node
+ * `/api/v1/network/exchangerate` (`1 HBAR = cent_equivalent / hbar_equivalent` USD cents).
+ */
+export function usdCentsToTinybars(usdCents: number, rate: MirrorExchangeRate): bigint {
+  const { cent_equivalent: centEq, hbar_equivalent: hbarEq } = rate.current_rate;
+  if (!Number.isFinite(usdCents) || usdCents <= 0 || centEq <= 0 || hbarEq <= 0) {
+    throw new Error('Invalid USD cents or Mirror Node exchange rate');
+  }
+  return BigInt(Math.round((usdCents * Number(TINYBARS_PER_HBAR) * hbarEq) / centEq));
 }
 
 function decodeBase64Utf8(b64: string): string {

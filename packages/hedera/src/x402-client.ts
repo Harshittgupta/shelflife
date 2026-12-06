@@ -98,6 +98,7 @@ export function createStandardHederaX402Fetch(params: {
   client: Client;
   fetchImpl?: typeof fetch | undefined;
   spendControls?: SpendControls | false | undefined;
+  requireAsset?: string | undefined;
 }): typeof fetch {
   const hederaSigner = createSignerBackedX402HederaSigner({
     signer: params.signer,
@@ -120,5 +121,9 @@ export function createStandardHederaX402Fetch(params: {
         ],
       },
     );
+  if (params.requireAsset) {
+    const required = params.requireAsset;
+    coreClient.registerPolicy((_version, reqs) => reqs.filter((r) => r.asset === required));
+  }
   return wrapFetchWithPayment(params.fetchImpl ?? fetch, coreClient);
 }

@@ -1,11 +1,24 @@
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MirrorNodeClient, TESTNET_USDC_TOKEN_ID } from '@shelflife/hedera';
+import { MirrorNodeClient, TESTNET_USDC_TOKEN_ID, usdCentsToTinybars } from '@shelflife/hedera';
 import { migrateUp } from './db/migrate.js';
 import { createDbPools } from './db/pool.js';
 import { createAppServer } from './server.js';
-import { X402Service, parseOurAccountsSet } from './x402/service.js';
+import { DEFAULT_QUOTE_PRICE_TINYBARS, X402Service, parseOurAccountsSet } from './x402/service.js';
+
+async function resolveQuotePriceTinybars(mirrorNode: MirrorNodeClient): Promise<bigint> {
+  const configured = process.env['QUOTE_PRICE_TINYBARS']?.trim();
+  if (configured) {
+    return BigInt(configured);
+  }
+  try {
+    const rate = await mirrorNode.fetchNetworkExchangeRate();
+    return usdCentsToTinybars(5, rate);
+  } catch {
+    return DEFAULT_QUOTE_PRICE_TINYBARS;
+  }
+}
 
 async function start(): Promise<void> {
   const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -27,13 +40,16 @@ async function start(): Promise<void> {
   await migrateUp(pools.writePool);
 
   const marketAccountId = process.env['MARKET_AGENT_ACCOUNT_ID']?.trim() ?? '';
+  const mirrorNode = new MirrorNodeClient(process.env['MIRROR_NODE_URL']);
+  const priceTinybars = await resolveQuotePriceTinybars(mirrorNode);
   const x402 = marketAccountId
     ? new X402Service({
         writePool: pools.writePool,
         readPool: pools.readPool,
-        mirrorNode: new MirrorNodeClient(process.env['MIRROR_NODE_URL']),
+        mirrorNode,
         marketAccountId,
         priceUsdcUnits: BigInt(process.env['FORECAST_PRICE_USDC_UNITS']?.trim() || '50000'),
+        priceTinybars,
         usdcTokenId: process.env['USDC_TOKEN_ID']?.trim() || TESTNET_USDC_TOKEN_ID,
         ourAccounts: parseOurAccountsSet(process.env),
       })
@@ -49,8 +65,8 @@ async function start(): Promise<void> {
     network: process.env['HEDERA_NETWORK']?.trim() || 'testnet',
   });
 
-  server.listen(port, () => {
-    process.stdout.write(`ShelfLife API listening on port ${String(port)}\n`);
+  server.listen(port, '0.0.0.0', () => {
+    process.stdout.write(`ShelfLife API listening on 0.0.0.0:${String(port)}\n`);
   });
 
   const shutdown = (): void => {

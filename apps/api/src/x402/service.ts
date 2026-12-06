@@ -6,6 +6,7 @@ import {
   encodePaymentResponseHeader,
 } from '@x402/core/http';
 import type { PaymentPayload, PaymentRequired, PaymentRequirements } from '@x402/core/types';
+import { HBAR_ASSET_ID } from '@x402/hedera';
 import {
   DEFAULT_POLICY_CONFIG,
   IST_OFFSET_MS,
@@ -27,6 +28,7 @@ import type { Pool } from 'pg';
 import { withOutboxTransaction } from '../db/outbox.js';
 
 export const DEFAULT_FORECAST_PRICE_USDC_UNITS = 50_000n;
+export const DEFAULT_QUOTE_PRICE_TINYBARS = 94_000_000n; // ~$0.05 USD at current Hedera rate
 export const DEFAULT_BLOCKY402_FACILITATOR_URL = 'https://api.testnet.blocky402.com';
 export const DEFAULT_BLOCKY402_FEE_PAYER = '0.0.7162784';
 export const HEDERA_TESTNET_CAIP2 = 'hedera:testnet';
@@ -44,6 +46,7 @@ export interface X402ServiceConfig {
   mirrorNode: Pick<MirrorNodeClient, 'fetchTransactionById'>;
   marketAccountId: string;
   priceUsdcUnits?: bigint | undefined;
+  priceTinybars?: bigint | undefined;
   usdcTokenId?: string | undefined;
   facilitator?: Pick<FacilitatorClient, 'verify' | 'settle'> | undefined;
   facilitatorUrl?: string | undefined;
@@ -122,23 +125,37 @@ export function buildX402PaymentRequired(params: {
   resourceUrl: string;
   description: string;
   priceUsdcUnits: bigint;
+  priceTinybars?: bigint | undefined;
   payToAccountId: string;
   usdcTokenId: string;
   feePayerAccountId: string;
   facilitatorUrl: string;
 }): { paymentRequired: PaymentRequired; encodedHeader: string } {
-  const accepts: PaymentRequirements = {
+  const sharedExtra = {
+    feePayer: params.feePayerAccountId,
+    assetTransferMethod: 'cryptoTransfer',
+    facilitatorUrl: params.facilitatorUrl,
+  };
+
+  const usdcAccept: PaymentRequirements = {
     scheme: 'exact',
     network: HEDERA_TESTNET_CAIP2,
     asset: params.usdcTokenId,
     amount: params.priceUsdcUnits.toString(),
     payTo: params.payToAccountId,
     maxTimeoutSeconds: 120,
-    extra: {
-      feePayer: params.feePayerAccountId,
-      assetTransferMethod: 'cryptoTransfer',
-      facilitatorUrl: params.facilitatorUrl,
-    },
+    extra: sharedExtra,
+  };
+
+  const priceTinybars = params.priceTinybars ?? DEFAULT_QUOTE_PRICE_TINYBARS;
+  const hbarAccept: PaymentRequirements = {
+    scheme: 'exact',
+    network: HEDERA_TESTNET_CAIP2,
+    asset: HBAR_ASSET_ID,
+    amount: priceTinybars.toString(),
+    payTo: params.payToAccountId,
+    maxTimeoutSeconds: 120,
+    extra: sharedExtra,
   };
 
   const paymentRequired: PaymentRequired = {
@@ -148,7 +165,7 @@ export function buildX402PaymentRequired(params: {
       description: params.description,
       mimeType: 'application/json',
     },
-    accepts: [accepts],
+    accepts: [usdcAccept, hbarAccept],
   };
 
   return {
@@ -157,16 +174,14 @@ export function buildX402PaymentRequired(params: {
   };
 }
 
-function verifyMirrorPaymentTransfer(
-  txs: readonly MirrorTransaction[],
+function verifyMirrorUsdcTransfer(
+  successTx: MirrorTransaction,
   payToAccountId: string,
   usdcTokenId: string,
   requiredAmount: bigint,
-): { ok: true; paidAmount: bigint; payerAccount: string } | { ok: false; reason: string } {
-  const successTx = txs.find((t) => t.result === 'SUCCESS');
-  if (!successTx) {
-    return { ok: false, reason: 'Transaction not settled with result=SUCCESS on Mirror Node' };
-  }
+):
+  | { ok: true; asset: 'USDC'; paidAmount: bigint; payerAccount: string }
+  | { ok: false; reason: string } {
   const transfers = successTx.token_transfers ?? [];
   const credit = transfers.find(
     (t) => t.token_id === usdcTokenId && t.account === payToAccountId && t.amount > 0,
@@ -189,9 +204,96 @@ function verifyMirrorPaymentTransfer(
     .sort((a, b) => a.amount - b.amount)[0];
   return {
     ok: true,
+    asset: 'USDC',
     paidAmount,
     payerAccount: debit?.account ?? 'unknown',
   };
+}
+
+function verifyMirrorHbarTransfer(
+  successTx: MirrorTransaction,
+  payToAccountId: string,
+  feePayerAccountId: string,
+  requiredTinybars: bigint,
+):
+  | { ok: true; asset: 'HBAR'; paidAmount: bigint; payerAccount: string }
+  | { ok: false; reason: string } {
+  const transfers = successTx.transfers ?? [];
+  const credit = transfers.find((t) => t.account === payToAccountId && t.amount > 0);
+  if (!credit) {
+    return {
+      ok: false,
+      reason: `No HBAR transfer credit to ${payToAccountId} found on Mirror Node`,
+    };
+  }
+  const paidAmount = BigInt(credit.amount);
+  if (paidAmount < requiredTinybars) {
+    return {
+      ok: false,
+      reason: `Underpaid proof: received ${paidAmount.toString()} tinybars, require ${requiredTinybars.toString()}`,
+    };
+  }
+  const debit = transfers
+    .filter((t) => t.account !== payToAccountId && t.account !== feePayerAccountId && t.amount < 0)
+    .sort((a, b) => a.amount - b.amount)[0];
+  return {
+    ok: true,
+    asset: 'HBAR',
+    paidAmount,
+    payerAccount: debit?.account ?? 'unknown',
+  };
+}
+
+function verifyMirrorPaymentTransfer(
+  txs: readonly MirrorTransaction[],
+  params: {
+    payToAccountId: string;
+    feePayerAccountId: string;
+    usdcTokenId: string;
+    priceUsdcUnits: bigint;
+    priceTinybars: bigint;
+    expectedAsset?: 'USDC' | 'HBAR' | undefined;
+  },
+):
+  | { ok: true; asset: 'USDC' | 'HBAR'; paidAmount: bigint; payerAccount: string }
+  | { ok: false; reason: string } {
+  const successTx = txs.find((t) => t.result === 'SUCCESS');
+  if (!successTx) {
+    return { ok: false, reason: 'Transaction not settled with result=SUCCESS on Mirror Node' };
+  }
+  if (params.expectedAsset === 'HBAR') {
+    return verifyMirrorHbarTransfer(
+      successTx,
+      params.payToAccountId,
+      params.feePayerAccountId,
+      params.priceTinybars,
+    );
+  }
+  if (params.expectedAsset === 'USDC') {
+    return verifyMirrorUsdcTransfer(
+      successTx,
+      params.payToAccountId,
+      params.usdcTokenId,
+      params.priceUsdcUnits,
+    );
+  }
+  const hasUsdcCredit = (successTx.token_transfers ?? []).some(
+    (t) => t.token_id === params.usdcTokenId && t.account === params.payToAccountId && t.amount > 0,
+  );
+  if (hasUsdcCredit) {
+    return verifyMirrorUsdcTransfer(
+      successTx,
+      params.payToAccountId,
+      params.usdcTokenId,
+      params.priceUsdcUnits,
+    );
+  }
+  return verifyMirrorHbarTransfer(
+    successTx,
+    params.payToAccountId,
+    params.feePayerAccountId,
+    params.priceTinybars,
+  );
 }
 
 export interface QuoteOutput {
@@ -217,6 +319,7 @@ export class X402Service {
   private readonly mirrorNode: Pick<MirrorNodeClient, 'fetchTransactionById'>;
   private readonly marketAccountId: string;
   private readonly priceUsdcUnits: bigint;
+  private readonly priceTinybars: bigint;
   private readonly usdcTokenId: string;
   private readonly facilitator: Pick<FacilitatorClient, 'verify' | 'settle'>;
   private readonly facilitatorUrl: string;
@@ -235,6 +338,10 @@ export class X402Service {
     this.mirrorNode = config.mirrorNode;
     this.marketAccountId = config.marketAccountId;
     this.priceUsdcUnits = config.priceUsdcUnits ?? DEFAULT_FORECAST_PRICE_USDC_UNITS;
+    this.priceTinybars = config.priceTinybars ?? DEFAULT_QUOTE_PRICE_TINYBARS;
+    if (this.priceUsdcUnits <= 0n || this.priceTinybars <= 0n) {
+      throw new Error('x402 prices must be positive');
+    }
     this.usdcTokenId = config.usdcTokenId ?? TESTNET_USDC_TOKEN_ID;
     this.facilitatorUrl = config.facilitatorUrl ?? DEFAULT_BLOCKY402_FACILITATOR_URL;
     this.blockyFeePayer = config.blockyFeePayer ?? DEFAULT_BLOCKY402_FEE_PAYER;
@@ -243,8 +350,8 @@ export class X402Service {
     this.ourAccounts = config.ourAccounts ?? new Set();
     this.policyConfig = config.policyConfig ?? DEFAULT_POLICY_CONFIG;
     this.minForecastSamples = config.minForecastSamples ?? MIN_FORECAST_HISTORY_SAMPLES;
-    this.mirrorPollAttempts = config.mirrorPollAttempts ?? 4;
-    this.mirrorPollIntervalMs = config.mirrorPollIntervalMs ?? 500;
+    this.mirrorPollAttempts = config.mirrorPollAttempts ?? 12;
+    this.mirrorPollIntervalMs = config.mirrorPollIntervalMs ?? 1000;
     this.nowFn = config.nowMs ?? (() => Date.now());
     this.sleepFn =
       config.sleep ??
@@ -556,6 +663,7 @@ export class X402Service {
       resourceUrl: params.requestUrl,
       description: params.description,
       priceUsdcUnits: this.priceUsdcUnits,
+      priceTinybars: this.priceTinybars,
       payToAccountId: this.marketAccountId,
       usdcTokenId: this.usdcTokenId,
       feePayerAccountId: this.blockyFeePayer,
@@ -595,6 +703,7 @@ export class X402Service {
 
     let decodedPayload: PaymentPayload | null = null;
     let candidateTxId: string | undefined = directTxIdHeader;
+    let expectedAsset: 'USDC' | 'HBAR' | undefined;
 
     if (paymentSigHeader) {
       try {
@@ -606,6 +715,20 @@ export class X402Service {
           'invalid_payment_header',
         );
       }
+
+      const acceptedAsset = decodedPayload.accepted.asset;
+      if (acceptedAsset === HBAR_ASSET_ID || acceptedAsset.toUpperCase() === 'HBAR') {
+        expectedAsset = 'HBAR';
+      } else if (acceptedAsset === this.usdcTokenId) {
+        expectedAsset = 'USDC';
+      } else if (acceptedAsset) {
+        return this.build402Result(
+          params,
+          `Unsupported payment asset "${acceptedAsset}"`,
+          'unsupported_asset',
+        );
+      }
+
       const rawTxB64 = decodedPayload.payload['transaction'];
       const directTx = decodedPayload.payload['transactionId'];
       if (typeof directTx === 'string' && directTx.trim()) {
@@ -621,25 +744,48 @@ export class X402Service {
             );
           }
           candidateTxId = tx.transactionId?.toString();
-          // Pre-check underpayment BEFORE calling facilitator settle so underpaid proofs never settle
-          const expectedTokenKey = Array.from(tx.tokenTransfers.keys()).find(
-            (tid) => tid.toString() === this.usdcTokenId,
-          );
-          const accountMap = expectedTokenKey ? tx.tokenTransfers.get(expectedTokenKey) : undefined;
-          let creditTotal = 0n;
-          if (accountMap) {
-            for (const [acct, amt] of accountMap) {
+
+          if (!expectedAsset) {
+            expectedAsset =
+              tx.tokenTransfers.size === 0 && tx.hbarTransfers.size > 0 ? 'HBAR' : 'USDC';
+          }
+
+          if (expectedAsset === 'HBAR') {
+            let creditTinybars = 0n;
+            for (const [acct, amt] of tx.hbarTransfers) {
               if (acct.toString() === this.marketAccountId) {
-                creditTotal += BigInt(amt.toString());
+                creditTinybars += BigInt(amt.toTinybars().toString());
               }
             }
-          }
-          if (creditTotal < this.priceUsdcUnits) {
-            return this.build402Result(
-              params,
-              `Underpaid proof: transaction transfers ${creditTotal.toString()} USDC units, require ${this.priceUsdcUnits.toString()}`,
-              'underpaid_proof',
+            if (creditTinybars < this.priceTinybars) {
+              return this.build402Result(
+                params,
+                `Underpaid proof: transaction transfers ${creditTinybars.toString()} tinybars, require ${this.priceTinybars.toString()}`,
+                'underpaid_proof',
+              );
+            }
+          } else {
+            const expectedTokenKey = Array.from(tx.tokenTransfers.keys()).find(
+              (tid) => tid.toString() === this.usdcTokenId,
             );
+            const accountMap = expectedTokenKey
+              ? tx.tokenTransfers.get(expectedTokenKey)
+              : undefined;
+            let creditTotal = 0n;
+            if (accountMap) {
+              for (const [acct, amt] of accountMap) {
+                if (acct.toString() === this.marketAccountId) {
+                  creditTotal += BigInt(amt.toString());
+                }
+              }
+            }
+            if (creditTotal < this.priceUsdcUnits) {
+              return this.build402Result(
+                params,
+                `Underpaid proof: transaction transfers ${creditTotal.toString()} USDC units, require ${this.priceUsdcUnits.toString()}`,
+                'underpaid_proof',
+              );
+            }
           }
         } catch {
           return this.build402Result(
@@ -673,12 +819,16 @@ export class X402Service {
         resourceUrl: params.requestUrl,
         description: params.description,
         priceUsdcUnits: this.priceUsdcUnits,
+        priceTinybars: this.priceTinybars,
         payToAccountId: this.marketAccountId,
         usdcTokenId: this.usdcTokenId,
         feePayerAccountId: this.blockyFeePayer,
         facilitatorUrl: this.facilitatorUrl,
       });
-      const requirements = paymentRequired.accepts[0];
+      const requirements =
+        expectedAsset === 'HBAR'
+          ? paymentRequired.accepts.find((a) => a.asset === HBAR_ASSET_ID)
+          : paymentRequired.accepts.find((a) => a.asset === this.usdcTokenId);
       if (!requirements) {
         return this.build402Result(params, 'Server payment requirements missing');
       }
@@ -705,12 +855,14 @@ export class X402Service {
 
     // Independently verify settled payment on Hedera Mirror Node before returning data (§4.8)
     const mirrorTxs = await this.pollMirrorTransaction(settledTxId);
-    const mirrorCheck = verifyMirrorPaymentTransfer(
-      mirrorTxs,
-      this.marketAccountId,
-      this.usdcTokenId,
-      this.priceUsdcUnits,
-    );
+    const mirrorCheck = verifyMirrorPaymentTransfer(mirrorTxs, {
+      payToAccountId: this.marketAccountId,
+      feePayerAccountId: this.blockyFeePayer,
+      usdcTokenId: this.usdcTokenId,
+      priceUsdcUnits: this.priceUsdcUnits,
+      priceTinybars: this.priceTinybars,
+      expectedAsset,
+    });
     if (!mirrorCheck.ok) {
       return this.build402Result(
         params,
@@ -736,12 +888,13 @@ export class X402Service {
           `INSERT INTO x402_payment_proofs (
              tx_id, endpoint, request_key, payer_account, asset, amount_base_units, is_internal
            )
-           VALUES ($1, $2, $3, $4, 'USDC', $5, $6)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
           [
             settledTxId,
             params.endpoint,
             params.requestKey,
             mirrorCheck.payerAccount,
+            mirrorCheck.asset,
             mirrorCheck.paidAmount.toString(),
             isInternal,
           ],
@@ -758,7 +911,7 @@ export class X402Service {
             payerAccount: mirrorCheck.payerAccount,
             isInternal,
             internal: isInternal,
-            asset: 'USDC',
+            asset: mirrorCheck.asset,
             amount: mirrorCheck.paidAmount.toString(),
             requestKey: params.requestKey,
             ts,

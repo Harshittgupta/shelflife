@@ -23,6 +23,7 @@ import {
   provisionTreasuryAccountInEnvFile,
   summarizeRevenueAndCosts,
   toMirrorTransactionId,
+  usdCentsToTinybars,
   type OutboxRow,
   type SignerAuditEntry,
 } from './index.js';
@@ -424,6 +425,24 @@ describe('HederaSigner guardrails (§4.4 layer 2, §4.7)', () => {
       { type: 'fee', asset: 'USDC', amount: '1000' },
     ]);
     expect(totals.revenueByAsset['USDC']).toBe(51_000n);
+  });
+
+  it('converts USD cents to integer tinybars via Mirror Node exchange rate', () => {
+    const rate = {
+      current_rate: {
+        cent_equivalent: 159707,
+        hbar_equivalent: 30000,
+        expiration_time: 1796526000,
+      },
+      next_rate: {
+        cent_equivalent: 153979,
+        hbar_equivalent: 30000,
+        expiration_time: 1796529600,
+      },
+      timestamp: '1796522462.163844104',
+    };
+    expect(usdCentsToTinybars(5, rate)).toBe(93_921_995n);
+    expect(() => usdCentsToTinybars(0, rate)).toThrow(/Invalid USD cents/);
   });
 });
 

@@ -20,7 +20,11 @@
     "hedera:setup-treasury": "tsx packages/hedera/src/setup-treasury.ts",
     "hedera:setup-topics": "tsx packages/hedera/src/setup-topics.ts",
     "hedera:verify-hcs": "tsx packages/hedera/src/publish-verify.ts",
-    "hedera:escrow-verify": "tsx packages/escrow/src/live-escrow-verify.ts"
+    "hedera:escrow-verify": "tsx packages/escrow/src/live-escrow-verify.ts",
+    "x402:self-test": "tsx apps/api/src/x402/self-test.ts"
+  },
+  "dependencies": {
+    "tsx": "^4.23.15"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -29,7 +33,6 @@
     "eslint-config-prettier": "^10.1.9",
     "fast-check": "^4.11.0",
     "prettier": "^3.10.2",
-    "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"

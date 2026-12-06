@@ -171,7 +171,12 @@ export function createAppServer(options: AppServerOptions): Server {
             return;
           }
           const host = typeof req.headers['host'] === 'string' ? req.headers['host'] : 'localhost';
-          const requestUrl = `${url.protocol}//${host}${req.url ?? url.pathname}`;
+          const forwardedProto =
+            typeof req.headers['x-forwarded-proto'] === 'string'
+              ? req.headers['x-forwarded-proto'].split(',')[0]?.trim()
+              : undefined;
+          const scheme = forwardedProto || url.protocol.replace(/:$/, '');
+          const requestUrl = `${scheme}://${host}${req.url ?? url.pathname}`;
           const result =
             url.pathname === '/forecast'
               ? await options.x402.handleForecastRequest({

@@ -67,6 +67,7 @@ export async function runShopperDoubleChargeAudit(input: {
     role: input.payerRole ?? 'market',
     client: input.hederaClient,
     fetchImpl: input.fetchImpl,
+    requireAsset: HBAR_ASSET_ID,
     spendControls: {
       allowedAssets: [
         {

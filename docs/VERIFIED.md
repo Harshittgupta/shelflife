@@ -268,3 +268,16 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
 - **Protocol & Price:** `x402Version: 2`, `scheme: "exact"`, `network: "hedera:testnet"`, `1 HBAR` (`100,000,000` tinybars, `asset: "0.0.0"`) per test, settled through the shopper service's own facilitator (client built with `@x402/fetch` + `@x402/core/client` + `@x402/hedera`).
 - **Signer Guardrail:** `0.0.11727234` is allow-listed in `HederaSigner` **only for HBAR (`0.0.0`)** with a strict **per-call cap of `1 HBAR` (`100,000,000` tinybars)**.
 - **Date recorded:** 2026-12-06 (live HTTP call held until deployment of `shopper-service-xi.vercel.app` is confirmed by project owner).
+
+---
+
+## 11. Blocky402 `/supported` HBAR Check & Mirror Node Exchange Rate for `QUOTE_PRICE_TINYBARS`
+
+- **Date checked:** 2026-12-06
+- **Blocky402 `/supported` (`https://api.testnet.blocky402.com/supported`):**
+  - Confirmed `kinds` entry: `x402Version: 2`, `scheme: "exact"`, `network: "hedera:testnet"`, `extra.feePayer: "0.0.7162784"`, `extra.assetTransferMethods: ["cryptoTransfer", "transferExecutor"]`, `extra.executors: ["0.0.11141171", "0.0.11223704", "0.0.11426068", "0.0.11712913"]`.
+  - Blocky402 `exact` on `hedera:testnet` supports native HBAR (`0.0.0`, tinybars) via `cryptoTransfer` alongside HTS USDC (`0.0.429274`).
+- **Mirror Node exchange rate (`https://testnet.mirrornode.hedera.com/api/v1/network/exchangerate`):**
+  - `current_rate`: `cent_equivalent: 159707`, `hbar_equivalent: 30000`, `expiration_time: 1796526000` (`1 HBAR = 5.323567 USD cents = $0.053236 USD`).
+  - Target `$0.05 USD` (`5` USD cents): `round(5 * 10^8 * 30000 / 159707) = 93,921,995 tinybars` (`~94,000,000` tinybars = `0.94 HBAR`).
+  - `QUOTE_PRICE_TINYBARS` defaults/is configured to `94000000` (`94_000_000n` tinybars) and `apps/api/src/main.ts` converts live from `/api/v1/network/exchangerate` (`usdCentsToTinybars(5, rate)`) when `QUOTE_PRICE_TINYBARS` is unset.

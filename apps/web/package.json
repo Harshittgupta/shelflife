@@ -13,9 +13,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "tesseract.js": "^7.0.0"
-  },
-  "devDependencies": {
+    "tesseract.js": "^7.0.0",
     "vite": "^8.4.1"
   }
 }

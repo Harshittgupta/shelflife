@@ -18,11 +18,13 @@ import {
   encodePaymentSignatureHeader,
 } from '@x402/core/http';
 import type { PaymentPayload } from '@x402/core/types';
+import { HBAR_ASSET_ID } from '@x402/hedera';
 import {
   HederaSigner,
   SHOPPER_SERVICE_ACCOUNT_ID,
   SHOPPER_SERVICE_MAX_TINYBARS,
   TESTNET_USDC_TOKEN_ID,
+  summarizeRevenueAndCosts,
   toMirrorTransactionId,
   type MirrorTransaction,
 } from '@shelflife/hedera';
@@ -31,10 +33,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_BLOCKY402_FEE_PAYER,
   DEFAULT_FORECAST_PRICE_USDC_UNITS,
+  DEFAULT_QUOTE_PRICE_TINYBARS,
   X402Service,
   createAppServer,
   parseOurAccountsSet,
   runShopperDoubleChargeAudit,
+  runX402SelfTest,
 } from '../index.js';
 
 function resolveTestDatabaseUrl(): string | undefined {
@@ -88,6 +92,50 @@ async function buildSignedUsdcPaymentHeaderAsync(params: {
       network: 'hedera:testnet',
       asset: TESTNET_USDC_TOKEN_ID,
       amount: params.amountUsdcUnits.toString(),
+      payTo: params.payToAccountId,
+      maxTimeoutSeconds: 120,
+      extra: {
+        feePayer: params.feePayerAccountId,
+        assetTransferMethod: 'cryptoTransfer',
+      },
+    },
+    payload: { transaction: txBytesB64 },
+  };
+  return {
+    encodedHeader: encodePaymentSignatureHeader(payload),
+    txId,
+  };
+}
+
+async function buildSignedHbarPaymentHeaderAsync(params: {
+  payerAccountId: string;
+  payerKey: PrivateKey;
+  payToAccountId: string;
+  feePayerAccountId: string;
+  amountTinybars: bigint;
+}): Promise<{ encodedHeader: string; txId: string }> {
+  const tx = new TransferTransaction()
+    .addHbarTransfer(params.payerAccountId, Hbar.fromTinybars((-params.amountTinybars).toString()))
+    .addHbarTransfer(params.payToAccountId, Hbar.fromTinybars(params.amountTinybars.toString()))
+    .setNodeAccountIds([AccountId.fromString('0.0.3')])
+    .setTransactionId(TransactionId.generate(AccountId.fromString(params.feePayerAccountId)))
+    .freeze();
+  await tx.sign(params.payerKey);
+  const txBytesB64 = Buffer.from(await tx.toBytesAsync()).toString('base64');
+  const txId = tx.transactionId?.toString() ?? '';
+
+  const payload: PaymentPayload = {
+    x402Version: 2,
+    resource: {
+      url: 'http://localhost/quote',
+      description: 'quote',
+      mimeType: 'application/json',
+    },
+    accepted: {
+      scheme: 'exact',
+      network: 'hedera:testnet',
+      asset: HBAR_ASSET_ID,
+      amount: params.amountTinybars.toString(),
       payTo: params.payToAccountId,
       maxTimeoutSeconds: 120,
       extra: {
@@ -248,15 +296,25 @@ describe.skipIf(!TEST_DATABASE_URL)(
             }
             const txId = parsedTx.transactionId?.toString() ?? '';
             const normId = toMirrorTransactionId(txId);
-            const transfers: Array<{ token_id: string; account: string; amount: number }> = [];
+            const tokenTransfers: Array<{ token_id: string; account: string; amount: number }> = [];
             for (const [tid, acctMap] of parsedTx.tokenTransfers) {
               for (const [acct, amt] of acctMap) {
-                transfers.push({
+                tokenTransfers.push({
                   token_id: tid.toString(),
                   account: acct.toString(),
                   amount: Number(amt.toString()),
                 });
               }
+            }
+            const hbarTransfers: Array<{ account: string; amount: number }> = [];
+            for (const [acct, amt] of parsedTx.hbarTransfers) {
+              hbarTransfers.push({
+                account: acct.toString(),
+                amount: Number(amt.toTinybars().toString()),
+              });
+            }
+            if (hbarTransfers.length > 0) {
+              hbarTransfers.push({ account: DEFAULT_BLOCKY402_FEE_PAYER, amount: -500_000 });
             }
             mirrorStore.set(normId, [
               {
@@ -264,7 +322,8 @@ describe.skipIf(!TEST_DATABASE_URL)(
                 consensus_timestamp: '1796500000.000000001',
                 result: 'SUCCESS',
                 name: 'CRYPTOTRANSFER',
-                token_transfers: transfers,
+                transfers: hbarTransfers,
+                token_transfers: tokenTransfers,
               },
             ]);
             return Promise.resolve({
@@ -362,10 +421,18 @@ describe.skipIf(!TEST_DATABASE_URL)(
       expect(decodedPr.accepts[0]?.amount).toBe('50000');
       expect(decodedPr.accepts[0]?.payTo).toBe(marketAccountId);
       expect(decodedPr.accepts[0]?.extra['feePayer']).toBe(DEFAULT_BLOCKY402_FEE_PAYER);
+      expect(decodedPr.accepts[1]?.scheme).toBe('exact');
+      expect(decodedPr.accepts[1]?.network).toBe('hedera:testnet');
+      expect(decodedPr.accepts[1]?.asset).toBe(HBAR_ASSET_ID);
+      expect(decodedPr.accepts[1]?.amount).toBe(DEFAULT_QUOTE_PRICE_TINYBARS.toString());
+      expect(decodedPr.accepts[1]?.payTo).toBe(marketAccountId);
 
       const forecastRes = await fetch(`${baseUrl}/forecast?shop=${richShopLabel}&date=2026-12-07`);
       expect(forecastRes.status).toBe(402);
-      expect(forecastRes.headers.get('PAYMENT-REQUIRED')).toBeTruthy();
+      const forecastPrHdr = forecastRes.headers.get('PAYMENT-REQUIRED') ?? '';
+      expect(forecastPrHdr).toBeTruthy();
+      const forecastPr = decodePaymentRequiredHeader(forecastPrHdr);
+      expect(forecastPr.accepts.some((a) => a.asset === HBAR_ASSET_ID)).toBe(true);
     });
 
     it('rejects underpaid proofs without settling or serving paid content', async () => {
@@ -384,6 +451,22 @@ describe.skipIf(!TEST_DATABASE_URL)(
       expect(res.status).toBe(402);
       const body = (await res.json()) as Record<string, unknown>;
       expect(body['reason']).toBe('underpaid_proof');
+      expect(settleCount).toBe(0);
+
+      const underpaidHbar = await buildSignedHbarPaymentHeaderAsync({
+        payerAccountId: outsideCallerAccount,
+        payerKey: outsideCallerKey,
+        payToAccountId: marketAccountId,
+        feePayerAccountId: DEFAULT_BLOCKY402_FEE_PAYER,
+        amountTinybars: DEFAULT_QUOTE_PRICE_TINYBARS - 1n,
+      });
+      const hbarRes = await fetch(
+        `${baseUrl}/quote?listPricePaise=12000&category=staples&dateType=best_before&expiryDate=2026-12-10`,
+        { headers: { 'PAYMENT-SIGNATURE': underpaidHbar.encodedHeader } },
+      );
+      expect(hbarRes.status).toBe(402);
+      const hbarBody = (await hbarRes.json()) as Record<string, unknown>;
+      expect(hbarBody['reason']).toBe('underpaid_proof');
       expect(settleCount).toBe(0);
     });
 
@@ -584,6 +667,77 @@ describe.skipIf(!TEST_DATABASE_URL)(
           `${baseUrl}/forecast?shop=${richShopLabel}&date=2026-12-07`,
         );
         expect(pausedForecast.status).toBe(503);
+      } finally {
+        hederaClient.close();
+      }
+    });
+
+    it('pays /quote once in HBAR from BUYER account via runX402SelfTest, prints HashScan link, and excludes internal call from revenue', async () => {
+      if (!pool) throw new Error('pool missing');
+
+      const buyerSigner = new HederaSigner({
+        accounts: {
+          buyer: {
+            accountId: internalBuyerAccount,
+            privateKey: internalBuyerKey.toStringDer(),
+          },
+          market: {
+            accountId: marketAccountId,
+            privateKey: PrivateKey.generateECDSA().toStringDer(),
+          },
+        },
+        perTxMaxTinybars: 1_000_000_000n,
+        perTxMaxUsdcUnits: 10_000_000n,
+        maxFeeBps: 500,
+        escrowPaused: false,
+      });
+
+      const hederaClient = Client.forTestnet();
+      try {
+        const result = await runX402SelfTest({
+          baseUrl,
+          signer: buyerSigner,
+          hederaClient,
+          ourAccounts: parseOurAccountsSet({
+            OUR_ACCOUNTS: `${internalBuyerAccount}, ${marketAccountId}`,
+          }),
+          maxTinybars: 1_000_000_000n,
+          expiryDateYmd: '2026-12-10',
+        });
+
+        expect(result.statusCode).toBe(200);
+        expect(result.payerAccountId).toBe(internalBuyerAccount);
+        expect(result.isInternalAccount).toBe(true);
+        expect(result.transactionId).toBeTruthy();
+        expect(result.hashScanUrl).toMatch(/^https:\/\/hashscan\.io\/testnet\/transaction\/0\.0\./);
+
+        const proofRes = await pool.query<{
+          asset: string;
+          amount_base_units: string;
+          payer_account: string;
+          is_internal: boolean;
+        }>(
+          `SELECT asset, amount_base_units, payer_account, is_internal
+             FROM x402_payment_proofs
+            WHERE tx_id = $1`,
+          [result.transactionId],
+        );
+        expect(proofRes.rows[0]?.asset).toBe('HBAR');
+        expect(proofRes.rows[0]?.amount_base_units).toBe(DEFAULT_QUOTE_PRICE_TINYBARS.toString());
+        expect(proofRes.rows[0]?.payer_account).toBe(internalBuyerAccount);
+        expect(proofRes.rows[0]?.is_internal).toBe(true);
+
+        const outboxRes = await pool.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM ledger_outbox WHERE hcs_topic = 'forecast-calls' AND payload->>'txId' = $1`,
+          [result.transactionId],
+        );
+        const hcsPayload = outboxRes.rows[0]?.payload;
+        expect(hcsPayload?.['asset']).toBe('HBAR');
+        expect(hcsPayload?.['isInternal']).toBe(true);
+
+        // Verify summarizeRevenueAndCosts excludes this internal HBAR payment
+        const summary = summarizeRevenueAndCosts([hcsPayload ?? {}]);
+        expect(summary.revenueByAsset['HBAR']).toBeUndefined();
       } finally {
         hederaClient.close();
       }
