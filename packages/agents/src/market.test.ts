@@ -556,4 +556,163 @@ describe('MarketAgent deterministic treasury controller (§4.3, §4.12)', () => 
     expect(persistedDecisionRows).toBe(2);
     expect(outboxHistory.at(-1)?.payload['outcome']).toBe('resume_paid_sales');
   });
+
+  it('classifies capital seed/top-ups, escrow returns, failed-tx fees, and reconciles exact Mirror Node balance', async () => {
+    const mockMirror: Pick<
+      MirrorNodeClient,
+      'fetchAccountBalance' | 'fetchTopicMessages' | 'fetchAccountTransactions'
+    > &
+      Pick<MirrorNodeClient, 'fetchNetworkExchangeRate'> = {
+      fetchAccountBalance(accountId: string): Promise<MirrorAccountBalance | null> {
+        if (accountId === '0.0.11747969') {
+          // 5 HBAR seed + 15 HBAR top-up + 0.94 HBAR internal + 0.002 HBAR escrow return + 1.04 HBAR external
+          // - 1.00 HBAR shopper cost - 0.006 HBAR failed tx fee = 20.976 HBAR (2,097,600,000 tinybars)
+          return Promise.resolve({
+            account: '0.0.11747969',
+            balance: 2_097_600_000,
+            tokens: [{ token_id: TESTNET_USDC_TOKEN_ID, balance: 100_000 }],
+          });
+        }
+        return Promise.resolve({ account: accountId, balance: 0, tokens: [] });
+      },
+      fetchNetworkExchangeRate: () =>
+        Promise.resolve({
+          current_rate: {
+            cent_equivalent: 150_000,
+            hbar_equivalent: 30_000,
+            expiration_time: 1800000000,
+          },
+          next_rate: {
+            cent_equivalent: 150_000,
+            hbar_equivalent: 30_000,
+            expiration_time: 1800003600,
+          },
+          timestamp: '1796540000.000000000',
+        }),
+      fetchTopicMessages(topicId: string): Promise<DecodedTopicMessage[]> {
+        if (topicId === '0.0.11748089') {
+          return Promise.resolve([
+            makeTopicMsg(topicId, 1, '1796533855.000000001', {
+              v: 1,
+              type: 'forecast_call',
+              asset: 'HBAR',
+              amount: '94000000',
+              payerAccount: '0.0.11747967',
+              txId: '0.0.7162784-1796533847-680819947',
+              isInternal: true,
+              ts: '2026-12-06T05:10:00.000Z',
+            }),
+            makeTopicMsg(topicId, 2, '1796538794.000000001', {
+              v: 1,
+              type: 'forecast_call',
+              asset: 'HBAR',
+              amount: '104000000',
+              payerAccount: '0.0.11644776',
+              txId: '0.0.7162784-1796538786-176476998',
+              isInternal: false,
+              ts: '2026-12-06T06:33:00.000Z',
+            }),
+            makeTopicMsg(topicId, 3, '1796534319.000000001', {
+              v: 1,
+              type: 'forecast_call',
+              asset: 'USDC',
+              amount: '100000',
+              payerAccount: '0.0.11727234',
+              isInternal: false,
+              ts: '2026-12-06T05:18:00.000Z',
+            }),
+          ]);
+        }
+        return Promise.resolve([]);
+      },
+      fetchAccountTransactions(): Promise<MirrorTransaction[]> {
+        return Promise.resolve([
+          {
+            transaction_id: '0.0.11733219-1796485710-311641791',
+            consensus_timestamp: '1796485716.000000001',
+            result: 'SUCCESS',
+            name: 'CRYPTOCREATEACCOUNT',
+            transfers: [
+              { account: '0.0.11733219', amount: -613_000_000 },
+              { account: '0.0.11747969', amount: 500_000_000 },
+            ],
+          },
+          {
+            transaction_id: '0.0.11733219-1796496046-991135564',
+            consensus_timestamp: '1796496051.000000001',
+            result: 'SUCCESS',
+            name: 'CRYPTOTRANSFER',
+            transfers: [
+              { account: '0.0.11733219', amount: -1_500_200_000 },
+              { account: '0.0.11747969', amount: 1_500_000_000 },
+            ],
+          },
+          {
+            transaction_id: '0.0.11747969-1796496086-232643609',
+            consensus_timestamp: '1796496090.000000001',
+            result: 'SUCCESS',
+            name: 'CRYPTOTRANSFER',
+            transfers: [
+              { account: '0.0.11750040', amount: -50_000_000 },
+              { account: '0.0.11747969', amount: 200_000 },
+            ],
+          },
+          {
+            transaction_id: '0.0.11747969-1796495897-011500290',
+            consensus_timestamp: '1796495897.000000001',
+            result: 'INSUFFICIENT_PAYER_BALANCE',
+            name: 'TOKENASSOCIATE',
+            transfers: [{ account: '0.0.11747969', amount: -600_000 }],
+          },
+          {
+            transaction_id: '0.0.7162784-1796533847-680819947',
+            consensus_timestamp: '1796533855.000000001',
+            result: 'SUCCESS',
+            name: 'CRYPTOTRANSFER',
+            transfers: [
+              { account: '0.0.11747967', amount: -94_000_000 },
+              { account: '0.0.11747969', amount: 94_000_000 },
+            ],
+          },
+          {
+            transaction_id: '0.0.7162784-1796538786-176476998',
+            consensus_timestamp: '1796538794.000000001',
+            result: 'SUCCESS',
+            name: 'CRYPTOTRANSFER',
+            transfers: [
+              { account: '0.0.11644776', amount: -104_000_000 },
+              { account: '0.0.11747969', amount: 104_000_000 },
+            ],
+          },
+          {
+            transaction_id: '0.0.11727236-1796534320-953428010',
+            consensus_timestamp: '1796534320.000000001',
+            result: 'SUCCESS',
+            name: 'CRYPTOTRANSFER',
+            transfers: [{ account: '0.0.11747969', amount: -100_000_000 }],
+          },
+        ]);
+      },
+    };
+
+    const snap = await readMarketLedgerFromHedera({
+      mirrorNode: mockMirror,
+      marketAccountId: '0.0.11747969',
+      treasuryAccountId: '0.0.11748076',
+      usdcTokenId: TESTNET_USDC_TOKEN_ID,
+      topics: { 'forecast-calls': '0.0.11748089' },
+      ourAccounts: new Set(['0.0.11733219', '0.0.11747967', '0.0.11747969']),
+    });
+
+    expect(snap.capital.capitalTinybars).toBe(2_000_000_000n);
+    expect(snap.capital.internalSelfTestTinybars).toBe(94_000_000n);
+    expect(snap.capital.escrowReturnsTinybars).toBe(200_000n);
+    expect(snap.revenueByAsset['HBAR']).toBe(104_000_000n);
+    expect(snap.revenueByAsset['USDC']).toBe(100_000n);
+    expect(snap.costsByAsset['HBAR']).toBe(100_600_000n);
+    expect(snap.reconciliation.differenceTinybars).toBe(0n);
+    expect(snap.reconciliation.reconciled).toBe(true);
+    expect(snap.usdEstimate?.hbarPriceUsd).toBe('0.0500');
+    expect(snap.usdEstimate?.outsideRevenueUsd).toBe('$0.15'); // 1.04*0.05 ($0.052) + $0.10 = $0.152 -> $0.15
+  });
 });

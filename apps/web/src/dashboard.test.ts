@@ -51,6 +51,48 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
             trailing7dRevenueByAsset: { HBAR: '222000000', USDC: '330000' },
             trailing7dCostsByAsset: { HBAR: '111000000' },
           },
+          capital: {
+            capitalTinybars: '2000000000',
+            internalSelfTestTinybars: '94000000',
+            escrowReturnsTinybars: '233972',
+            transfers: [
+              {
+                txId: '0.0.11733219-1796496046-991135564',
+                hashscanUrl:
+                  'https://hashscan.io/testnet/transaction/0.0.11733219-1796496046-991135564',
+                consensusTimestamp: '1796496051.117776104',
+                txType: 'CRYPTOTRANSFER',
+                category: 'top_up',
+                fromAccounts: ['0.0.11733219'],
+                amountTinybars: '1500000000',
+              },
+            ],
+          },
+          reconciliation: {
+            startingBalanceTinybars: '0',
+            capitalTinybars: '2000000000',
+            internalSelfTestTinybars: '94000000',
+            escrowReturnsTinybars: '233972',
+            outsideRevenueTinybars: '222000000',
+            costsTinybars: '111000000',
+            treasurySweepsTinybars: '0',
+            expectedBalanceTinybars: '987654321',
+            actualBalanceTinybars: '987654321',
+            differenceTinybars: '0',
+            reconciled: true,
+          },
+          usdEstimate: {
+            isEstimate: true,
+            usdcAssumedUsd: '1.00',
+            hbarPriceUsd: '0.0500',
+            rateTimestamp: '1796540000.000000000',
+            outsideRevenueMicroUsd: '441000',
+            costsMicroUsd: '55500',
+            netMicroUsd: '385500',
+            outsideRevenueUsd: '$0.44',
+            costsUsd: '$0.06',
+            netUsd: '$0.39',
+          },
           recentEntries: [
             {
               topic: 'agent-decisions',
@@ -148,6 +190,13 @@ describe('ShelfLife live public dashboard renderer (§16)', () => {
     expect(html).toContain('2.22 HBAR');
     expect(html).toContain('0.33 USDC');
     expect(html).toContain('1.11 HBAR (111000000 tinybars)'); // Net HBAR = 222M - 111M
+    expect(html).toContain('Capital from Our Accounts');
+    expect(html).toContain('20 HBAR');
+    expect(html).toContain('0.0.11733219-1796496046-991135564');
+    expect(html).toContain('Reconciled (0 diff)');
+    expect(html).toContain('Estimated USD Net:');
+    expect(html).toContain('$0.39');
+    expect(html).toContain('HBAR ≈ $0.0500 via Mirror Node');
     expect(html).toContain('0.0.992200');
     expect(html).toContain('2026-12-06T09:00:00.000Z');
     // Decisions & Paid API

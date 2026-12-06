@@ -56,6 +56,81 @@ export function toMirrorTransactionId(transactionId: string): string {
   return `${payer}-${rest}`;
 }
 
+export const USDC_BASE_UNITS_PER_USD = 1_000_000n;
+
+export interface UsdLedgerEstimate {
+  isEstimate: true;
+  usdcAssumedUsd: string;
+  hbarPriceUsd: string;
+  rateTimestamp: string;
+  outsideRevenueMicroUsd: bigint;
+  costsMicroUsd: bigint;
+  netMicroUsd: bigint;
+  outsideRevenueUsd: string;
+  costsUsd: string;
+  netUsd: string;
+}
+
+/**
+ * Convert signed integer tinybars to micro-USD (`1 USD = 1_000_000 microUsd`) using the
+ * Mirror Node `/api/v1/network/exchangerate` ratio (`1 HBAR = cent_equivalent / hbar_equivalent` USD cents).
+ */
+export function tinybarsToMicroUsd(tinybars: bigint, rate: MirrorExchangeRate): bigint {
+  const { cent_equivalent: centEq, hbar_equivalent: hbarEq } = rate.current_rate;
+  if (centEq <= 0 || hbarEq <= 0) {
+    throw new Error('Invalid Mirror Node exchange rate');
+  }
+  const negative = tinybars < 0n;
+  const abs = negative ? -tinybars : tinybars;
+  const denom = TINYBARS_PER_HBAR * BigInt(hbarEq);
+  const micro = (abs * BigInt(centEq) * 10_000n + denom / 2n) / denom;
+  return negative ? -micro : micro;
+}
+
+/** Format signed integer micro-USD (`1_000_000 = $1.00`) to a dollar string like `$0.16` or `-$0.50`. */
+export function formatMicroUsd(microUsd: bigint, decimals = 2): string {
+  const negative = microUsd < 0n;
+  const abs = negative ? -microUsd : microUsd;
+  const divisor = 10n ** BigInt(6 - decimals);
+  const rounded = (abs + divisor / 2n) / divisor;
+  const scale = 10n ** BigInt(decimals);
+  const whole = rounded / scale;
+  const frac = (rounded % scale).toString().padStart(decimals, '0');
+  return `${negative ? '-' : ''}$${whole.toString()}.${frac}`;
+}
+
+/** Compute an estimated USD summary (USDC = $1, HBAR via Mirror Node rate) alongside native figures. */
+export function computeLedgerUsdEstimate(params: {
+  revenueByAsset: Record<string, bigint>;
+  costsByAsset: Record<string, bigint>;
+  rate: MirrorExchangeRate;
+}): UsdLedgerEstimate {
+  const sumMicro = (byAsset: Record<string, bigint>): bigint => {
+    const hbarMicro = tinybarsToMicroUsd(byAsset['HBAR'] ?? 0n, params.rate);
+    const usdcMicro = byAsset['USDC'] ?? 0n; // 1 USDC = 1_000_000 base units = $1.00
+    return hbarMicro + usdcMicro;
+  };
+  const outsideRevenueMicroUsd = sumMicro(params.revenueByAsset);
+  const costsMicroUsd = sumMicro(params.costsByAsset);
+  const netMicroUsd = outsideRevenueMicroUsd - costsMicroUsd;
+  const oneHbarMicro = tinybarsToMicroUsd(TINYBARS_PER_HBAR, params.rate);
+  const hbarWhole = oneHbarMicro / 1_000_000n;
+  const hbarFrac = (oneHbarMicro % 1_000_000n).toString().padStart(6, '0').slice(0, 4);
+
+  return {
+    isEstimate: true,
+    usdcAssumedUsd: '1.00',
+    hbarPriceUsd: `${hbarWhole.toString()}.${hbarFrac}`,
+    rateTimestamp: params.rate.timestamp,
+    outsideRevenueMicroUsd,
+    costsMicroUsd,
+    netMicroUsd,
+    outsideRevenueUsd: formatMicroUsd(outsideRevenueMicroUsd),
+    costsUsd: formatMicroUsd(costsMicroUsd),
+    netUsd: formatMicroUsd(netMicroUsd),
+  };
+}
+
 /**
  * Convert positive USD cents (e.g. `5` for $0.05) to integer tinybars using Mirror Node
  * `/api/v1/network/exchangerate` (`1 HBAR = cent_equivalent / hbar_equivalent` USD cents).

@@ -330,7 +330,8 @@ export async function readPublicAgentLedger(params: {
   mirrorNode: Pick<
     MirrorNodeClient,
     'fetchAccountBalance' | 'fetchTopicMessages' | 'fetchAccountTransactions'
-  >;
+  > &
+    Partial<Pick<MirrorNodeClient, 'fetchNetworkExchangeRate'>>;
   marketAccountId: string;
   treasuryAccountId?: string | undefined;
   usdcTokenId: string;
@@ -367,6 +368,47 @@ export async function readPublicAgentLedger(params: {
       trailing7dRevenueByAsset: serializeBigIntRecord(snapshot.trailingRevenueByAsset),
       trailing7dCostsByAsset: serializeBigIntRecord(snapshot.trailingCostsByAsset),
     },
+    capital: {
+      capitalTinybars: snapshot.capital.capitalTinybars.toString(),
+      internalSelfTestTinybars: snapshot.capital.internalSelfTestTinybars.toString(),
+      escrowReturnsTinybars: snapshot.capital.escrowReturnsTinybars.toString(),
+      transfers: snapshot.capital.transfers.map((t) => ({
+        txId: t.txId,
+        hashscanUrl: t.hashscanUrl,
+        consensusTimestamp: t.consensusTimestamp,
+        txType: t.txType,
+        category: t.category,
+        fromAccounts: t.fromAccounts,
+        amountTinybars: t.amountTinybars.toString(),
+      })),
+    },
+    reconciliation: {
+      startingBalanceTinybars: snapshot.reconciliation.startingBalanceTinybars.toString(),
+      capitalTinybars: snapshot.reconciliation.capitalTinybars.toString(),
+      internalSelfTestTinybars: snapshot.reconciliation.internalSelfTestTinybars.toString(),
+      escrowReturnsTinybars: snapshot.reconciliation.escrowReturnsTinybars.toString(),
+      outsideRevenueTinybars: snapshot.reconciliation.outsideRevenueTinybars.toString(),
+      costsTinybars: snapshot.reconciliation.costsTinybars.toString(),
+      treasurySweepsTinybars: snapshot.reconciliation.treasurySweepsTinybars.toString(),
+      expectedBalanceTinybars: snapshot.reconciliation.expectedBalanceTinybars.toString(),
+      actualBalanceTinybars: snapshot.reconciliation.actualBalanceTinybars.toString(),
+      differenceTinybars: snapshot.reconciliation.differenceTinybars.toString(),
+      reconciled: snapshot.reconciliation.reconciled,
+    },
+    usdEstimate: snapshot.usdEstimate
+      ? {
+          isEstimate: snapshot.usdEstimate.isEstimate,
+          usdcAssumedUsd: snapshot.usdEstimate.usdcAssumedUsd,
+          hbarPriceUsd: snapshot.usdEstimate.hbarPriceUsd,
+          rateTimestamp: snapshot.usdEstimate.rateTimestamp,
+          outsideRevenueMicroUsd: snapshot.usdEstimate.outsideRevenueMicroUsd.toString(),
+          costsMicroUsd: snapshot.usdEstimate.costsMicroUsd.toString(),
+          netMicroUsd: snapshot.usdEstimate.netMicroUsd.toString(),
+          outsideRevenueUsd: snapshot.usdEstimate.outsideRevenueUsd,
+          costsUsd: snapshot.usdEstimate.costsUsd,
+          netUsd: snapshot.usdEstimate.netUsd,
+        }
+      : null,
     recentEntries: snapshot.recentEntries,
   };
 }

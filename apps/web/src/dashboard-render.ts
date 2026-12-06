@@ -11,6 +11,16 @@ export interface LedgerEntryView {
   record: Record<string, unknown>;
 }
 
+export interface MirrorInflowTransferView {
+  txId: string;
+  hashscanUrl: string;
+  consensusTimestamp: string;
+  txType: string;
+  category: string;
+  fromAccounts: string[];
+  amountTinybars: string;
+}
+
 export interface AgentLedgerResponse {
   network: string;
   source: string;
@@ -34,6 +44,44 @@ export interface AgentLedgerResponse {
     trailing7dRevenueByAsset: Record<string, string>;
     trailing7dCostsByAsset: Record<string, string>;
   };
+  capital?:
+    | {
+        capitalTinybars: string;
+        internalSelfTestTinybars: string;
+        escrowReturnsTinybars: string;
+        transfers: MirrorInflowTransferView[];
+      }
+    | undefined;
+  reconciliation?:
+    | {
+        startingBalanceTinybars: string;
+        capitalTinybars: string;
+        internalSelfTestTinybars: string;
+        escrowReturnsTinybars: string;
+        outsideRevenueTinybars: string;
+        costsTinybars: string;
+        treasurySweepsTinybars: string;
+        expectedBalanceTinybars: string;
+        actualBalanceTinybars: string;
+        differenceTinybars: string;
+        reconciled: boolean;
+      }
+    | undefined;
+  usdEstimate?:
+    | {
+        isEstimate: boolean;
+        usdcAssumedUsd: string;
+        hbarPriceUsd: string;
+        rateTimestamp: string;
+        outsideRevenueMicroUsd: string;
+        costsMicroUsd: string;
+        netMicroUsd: string;
+        outsideRevenueUsd: string;
+        costsUsd: string;
+        netUsd: string;
+      }
+    | null
+    | undefined;
   recentEntries: LedgerEntryView[];
 }
 
@@ -240,14 +288,53 @@ function renderBooksSection(state: DashboardViewState['ledgerState']): string {
       <div class="stat">
         <div class="stat-label">Outside Revenue (Excludes Internal)</div>
         <div class="stat-value">${escHtml(formatAssetSummary(d.totals.revenueByAsset))}</div>
-        <div class="stat-sub">Trailing 7d: ${escHtml(formatAssetSummary(d.totals.trailing7dRevenueByAsset))} · Excluded internal calls: ${escHtml(String(d.totals.excludedInternalRecords))}</div>
+        <div class="stat-sub">Trailing 7d: ${escHtml(formatAssetSummary(d.totals.trailing7dRevenueByAsset))} · Excluded internal calls: ${escHtml(String(d.totals.excludedInternalRecords))}${d.usdEstimate ? ` · Estimate: ${escHtml(d.usdEstimate.outsideRevenueUsd)}` : ''}</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Operational Costs</div>
+        <div class="stat-label">Operational Costs &amp; Net</div>
         <div class="stat-value">${escHtml(formatAssetSummary(d.totals.costsByAsset))}</div>
-        <div class="stat-sub">Net: ${escHtml(formatNetSummary(d.totals.revenueByAsset, d.totals.costsByAsset))}</div>
+        <div class="stat-sub">Net: ${escHtml(formatNetSummary(d.totals.revenueByAsset, d.totals.costsByAsset))}${d.usdEstimate ? ` · Estimated USD Net: <strong>${escHtml(d.usdEstimate.netUsd)}</strong> (estimate: USDC = $${escHtml(d.usdEstimate.usdcAssumedUsd)}, HBAR ≈ $${escHtml(d.usdEstimate.hbarPriceUsd)} via Mirror Node)` : ''}</div>
       </div>
+      ${
+        d.capital
+          ? `<div class="stat">
+              <div class="stat-label">Capital from Our Accounts</div>
+              <div class="stat-value">${escHtml(formatFixedUnits(d.capital.capitalTinybars, 8))} HBAR</div>
+              <div class="stat-sub">${escHtml(d.capital.capitalTinybars)} tinybars (seed + top-ups, separate from revenue) · Internal self-tests: ${escHtml(formatFixedUnits(d.capital.internalSelfTestTinybars, 8))} HBAR · Escrow returns: ${escHtml(formatFixedUnits(d.capital.escrowReturnsTinybars, 8))} HBAR</div>
+            </div>`
+          : ''
+      }
+      ${
+        d.reconciliation
+          ? `<div class="stat">
+              <div class="stat-label">HBAR Reconciliation</div>
+              <div class="stat-value">${d.reconciliation.reconciled ? 'Reconciled (0 diff)' : `Diff: ${escHtml(formatFixedUnits(d.reconciliation.differenceTinybars, 8))} HBAR (${escHtml(d.reconciliation.differenceTinybars)} tinybars)`}</div>
+              <div class="stat-sub">Start ${escHtml(formatFixedUnits(d.reconciliation.startingBalanceTinybars, 8))} + Capital ${escHtml(formatFixedUnits(d.reconciliation.capitalTinybars, 8))} + Internal ${escHtml(formatFixedUnits(d.reconciliation.internalSelfTestTinybars, 8))} + Escrow Returns ${escHtml(formatFixedUnits(d.reconciliation.escrowReturnsTinybars, 8))} + Revenue ${escHtml(formatFixedUnits(d.reconciliation.outsideRevenueTinybars, 8))} − Costs ${escHtml(formatFixedUnits(d.reconciliation.costsTinybars, 8))} − Sweeps ${escHtml(formatFixedUnits(d.reconciliation.treasurySweepsTinybars, 8))} = ${escHtml(formatFixedUnits(d.reconciliation.expectedBalanceTinybars, 8))} HBAR (actual ${escHtml(formatFixedUnits(d.reconciliation.actualBalanceTinybars, 8))} HBAR)</div>
+            </div>`
+          : ''
+      }
     </div>
+    ${
+      d.capital && d.capital.transfers.length > 0
+        ? `<div class="table-wrap">
+            <table>
+              <thead><tr><th>Inflow Category</th><th>From</th><th>Amount</th><th>Tx ID (HashScan)</th></tr></thead>
+              <tbody>
+                ${d.capital.transfers
+                  .map(
+                    (t) => `<tr>
+                      <td><code>${escHtml(t.category)}</code> (${escHtml(t.txType)})</td>
+                      <td><code>${escHtml(t.fromAccounts.join(', ') || 'system')}</code></td>
+                      <td>${escHtml(formatFixedUnits(t.amountTinybars, 8))} HBAR (${escHtml(t.amountTinybars)} tinybars)</td>
+                      <td><a href="${escHtml(t.hashscanUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(t.txId)}</a></td>
+                    </tr>`,
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>`
+        : ''
+    }
     <div class="table-wrap">
       <table>
         <thead><tr><th>Topic / Seq</th><th>Type</th><th>Amount / Details</th><th>Timestamp</th><th>Proof</th></tr></thead>

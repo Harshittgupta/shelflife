@@ -1,4 +1,5 @@
 import {
+  computeLedgerUsdEstimate,
   isCountedLedgerRecord,
   summarizeRevenueAndCosts,
   toMirrorTransactionId,
@@ -6,6 +7,7 @@ import {
   type HcsTopicName,
   type MirrorNodeClient,
   type MirrorTransaction,
+  type UsdLedgerEstimate,
 } from '@shelflife/hedera';
 
 export interface LedgerTopicMap {
@@ -20,6 +22,40 @@ export interface UnloggedMirrorCost {
   tinybars: bigint;
   category: 'network_fee' | 'shopper_test' | 'escrow_create';
   ts: string;
+  inTrailingWindow: boolean;
+}
+
+export type MirrorInflowCategory = 'seed' | 'top_up' | 'internal_self_test' | 'escrow_return';
+
+export interface ClassifiedMirrorInflow {
+  txId: string;
+  hashscanUrl: string;
+  consensusTimestamp: string;
+  txType: string;
+  category: MirrorInflowCategory;
+  fromAccounts: string[];
+  amountTinybars: bigint;
+}
+
+export interface MirrorCapitalSummary {
+  capitalTinybars: bigint;
+  internalSelfTestTinybars: bigint;
+  escrowReturnsTinybars: bigint;
+  transfers: ClassifiedMirrorInflow[];
+}
+
+export interface LedgerReconciliation {
+  startingBalanceTinybars: bigint;
+  capitalTinybars: bigint;
+  internalSelfTestTinybars: bigint;
+  escrowReturnsTinybars: bigint;
+  outsideRevenueTinybars: bigint;
+  costsTinybars: bigint;
+  treasurySweepsTinybars: bigint;
+  expectedBalanceTinybars: bigint;
+  actualBalanceTinybars: bigint;
+  differenceTinybars: bigint;
+  reconciled: boolean;
 }
 
 export interface PublicLedgerEntry {
@@ -48,6 +84,9 @@ export interface HederaMarketLedgerSnapshot {
   excludedVerificationRecords: number;
   excludedInternalRecords: number;
   unloggedCosts: UnloggedMirrorCost[];
+  capital: MirrorCapitalSummary;
+  reconciliation: LedgerReconciliation;
+  usdEstimate: UsdLedgerEstimate | null;
   recentEntries: PublicLedgerEntry[];
 }
 
@@ -72,23 +111,33 @@ function resolveTxRefFromRecord(record: Record<string, unknown>): string | null 
   return null;
 }
 
-function classifyMirrorTxCosts(params: {
+function classifyMirrorLedgerFlows(params: {
   txs: readonly MirrorTransaction[];
   marketAccountId: string;
   treasuryAccountId: string | null;
   ourAccounts: ReadonlySet<string>;
   seenCostTxIds: ReadonlySet<string>;
+  excludedInternalTxIds: ReadonlySet<string>;
+  countedRevenueTxIds: ReadonlySet<string>;
   cutoffMs: number;
-}): UnloggedMirrorCost[] {
-  const found: UnloggedMirrorCost[] = [];
-  for (const tx of params.txs) {
-    if (tx.result !== 'SUCCESS') continue;
-    const normId = toMirrorTransactionId(tx.transaction_id);
-    if (params.seenCostTxIds.has(normId)) continue;
+  baseUrl: string;
+}): {
+  unloggedCosts: UnloggedMirrorCost[];
+  inflows: MirrorCapitalSummary;
+  treasurySweepsTinybars: bigint;
+} {
+  const unloggedCosts: UnloggedMirrorCost[] = [];
+  const inflowTransfers: ClassifiedMirrorInflow[] = [];
+  let capitalTinybars = 0n;
+  let internalSelfTestTinybars = 0n;
+  let escrowReturnsTinybars = 0n;
+  let treasurySweepsTinybars = 0n;
 
+  for (const tx of params.txs) {
+    const normId = toMirrorTransactionId(tx.transaction_id);
     const sec = Number(tx.consensus_timestamp.split('.')[0] ?? '0');
     const txMs = Number.isFinite(sec) ? sec * 1000 : 0;
-    if (txMs > 0 && txMs < params.cutoffMs) continue;
+    const inTrailingWindow = txMs === 0 || txMs >= params.cutoffMs;
     const ts = new Date(txMs || Date.now()).toISOString();
 
     const transfers = tx.transfers ?? [];
@@ -96,16 +145,58 @@ function classifyMirrorTxCosts(params: {
       .filter((t) => t.account === params.marketAccountId)
       .reduce((acc, t) => acc + BigInt(t.amount), 0n);
 
+    if (marketDelta > 0n && tx.result === 'SUCCESS') {
+      if (params.countedRevenueTxIds.has(normId)) {
+        continue;
+      }
+
+      const senders = transfers
+        .filter(
+          (t) =>
+            t.amount < 0 &&
+            t.account !== params.marketAccountId &&
+            !/^0\.0\.(\d{1,3})$/.test(t.account),
+        )
+        .map((t) => ({ account: t.account, amount: BigInt(-t.amount) }));
+
+      let category: MirrorInflowCategory;
+      if (params.excludedInternalTxIds.has(normId)) {
+        category = 'internal_self_test';
+        internalSelfTestTinybars += marketDelta;
+      } else if (senders.some((s) => params.ourAccounts.has(s.account))) {
+        category = tx.name === 'CRYPTOCREATEACCOUNT' ? 'seed' : 'top_up';
+        capitalTinybars += marketDelta;
+      } else {
+        category = 'escrow_return';
+        escrowReturnsTinybars += marketDelta;
+      }
+
+      inflowTransfers.push({
+        txId: normId,
+        hashscanUrl: `${params.baseUrl}/transaction/${normId}`,
+        consensusTimestamp: tx.consensus_timestamp,
+        txType: tx.name,
+        category,
+        fromAccounts: senders.map((s) => s.account),
+        amountTinybars: marketDelta,
+      });
+      continue;
+    }
+
     if (marketDelta >= 0n) continue;
     const debited = -marketDelta;
 
     const isTreasurySweep =
+      tx.result === 'SUCCESS' &&
       params.treasuryAccountId !== null &&
       transfers.some((t) => t.account === params.treasuryAccountId && t.amount > 0);
     if (isTreasurySweep) {
       // Sweeping profit to our own treasury is an equity transfer, not an operational cost.
+      treasurySweepsTinybars += debited;
       continue;
     }
+
+    if (params.seenCostTxIds.has(normId)) continue;
 
     let category: 'network_fee' | 'shopper_test' | 'escrow_create' = 'network_fee';
     if (tx.name === 'CRYPTOCREATEACCOUNT' || tx.name === 'TOKENASSOCIATE') {
@@ -122,14 +213,26 @@ function classifyMirrorTxCosts(params: {
       category = 'shopper_test';
     }
 
-    found.push({
+    unloggedCosts.push({
       txId: normId,
       tinybars: debited,
       category,
       ts,
+      inTrailingWindow,
     });
   }
-  return found;
+
+  inflowTransfers.sort((a, b) => b.consensusTimestamp.localeCompare(a.consensusTimestamp));
+  return {
+    unloggedCosts,
+    inflows: {
+      capitalTinybars,
+      internalSelfTestTinybars,
+      escrowReturnsTinybars,
+      transfers: inflowTransfers,
+    },
+    treasurySweepsTinybars,
+  };
 }
 
 /**
@@ -140,7 +243,8 @@ export async function readMarketLedgerFromHedera(params: {
   mirrorNode: Pick<
     MirrorNodeClient,
     'fetchAccountBalance' | 'fetchTopicMessages' | 'fetchAccountTransactions'
-  >;
+  > &
+    Partial<Pick<MirrorNodeClient, 'fetchNetworkExchangeRate'>>;
   marketAccountId: string;
   treasuryAccountId?: string | undefined;
   usdcTokenId: string;
@@ -157,14 +261,17 @@ export async function readMarketLedgerFromHedera(params: {
   const cutoffMs = nowMs - windowDays * 86_400_000;
   const treasuryId = params.treasuryAccountId?.trim() || null;
 
-  const [marketBal, treasuryBal, accountTxs] = await Promise.all([
+  const [marketBal, treasuryBal, accountTxs, exchangeRate] = await Promise.all([
     params.mirrorNode.fetchAccountBalance(params.marketAccountId),
     treasuryId ? params.mirrorNode.fetchAccountBalance(treasuryId) : Promise.resolve(null),
     params.mirrorNode.fetchAccountTransactions(params.marketAccountId, {
-      limit: 50,
+      limit: 100,
       order: 'desc',
-      maxPages: 2,
+      maxPages: 25,
     }),
+    params.mirrorNode.fetchNetworkExchangeRate
+      ? params.mirrorNode.fetchNetworkExchangeRate().catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const balanceTinybars = BigInt(marketBal?.balance ?? 0);
@@ -189,9 +296,9 @@ export async function readMarketLedgerFromHedera(params: {
     topicEntries.map(async (entry) => ({
       ...entry,
       messages: await params.mirrorNode.fetchTopicMessages(entry.topicId, {
-        limit: 50,
+        limit: 100,
         order: 'desc',
-        maxPages: 4,
+        maxPages: 25,
       }),
     })),
   );
@@ -199,6 +306,8 @@ export async function readMarketLedgerFromHedera(params: {
   const ledgerRecords: Array<Record<string, unknown>> = [];
   const trailingRecords: Array<Record<string, unknown>> = [];
   const seenCostTxIds = new Set<string>();
+  const excludedInternalTxIds = new Set<string>();
+  const countedRevenueTxIds = new Set<string>();
   const recentEntries: PublicLedgerEntry[] = [];
 
   for (const { topic, topicId, messages } of fetchedByTopic) {
@@ -206,9 +315,9 @@ export async function readMarketLedgerFromHedera(params: {
       const rec = msg.json;
       if (!rec) continue;
 
-      if (rec['type'] === 'cost') {
-        const txRef = resolveTxRefFromRecord(rec);
-        if (txRef) seenCostTxIds.add(txRef);
+      const txRef = resolveTxRefFromRecord(rec);
+      if (rec['type'] === 'cost' && txRef) {
+        seenCostTxIds.add(txRef);
       }
 
       const payer = typeof rec['payerAccount'] === 'string' ? rec['payerAccount'] : '';
@@ -219,6 +328,16 @@ export async function readMarketLedgerFromHedera(params: {
       const isExcluded =
         !isCountedLedgerRecord(rec) || (rec['type'] === 'forecast_call' && isInternal);
 
+      if (rec['type'] === 'forecast_call' && txRef) {
+        if (isInternal) {
+          excludedInternalTxIds.add(txRef);
+        } else if (isCountedLedgerRecord(rec)) {
+          countedRevenueTxIds.add(txRef);
+        }
+      } else if (rec['type'] === 'fee' && txRef && isCountedLedgerRecord(rec)) {
+        countedRevenueTxIds.add(txRef);
+      }
+
       if (topic !== 'agent-decisions') {
         ledgerRecords.push(rec);
         if (parseTimestampMs(msg) >= cutoffMs) {
@@ -226,7 +345,6 @@ export async function readMarketLedgerFromHedera(params: {
         }
       }
 
-      const txRef = resolveTxRefFromRecord(rec);
       recentEntries.push({
         topic,
         topicId,
@@ -242,13 +360,16 @@ export async function readMarketLedgerFromHedera(params: {
 
   recentEntries.sort((a, b) => b.consensusTimestamp.localeCompare(a.consensusTimestamp));
 
-  const unloggedCosts = classifyMirrorTxCosts({
+  const flows = classifyMirrorLedgerFlows({
     txs: accountTxs,
     marketAccountId: params.marketAccountId,
     treasuryAccountId: treasuryId,
     ourAccounts: params.ourAccounts,
     seenCostTxIds,
+    excludedInternalTxIds,
+    countedRevenueTxIds,
     cutoffMs,
+    baseUrl,
   });
 
   const fullSummary = summarizeRevenueAndCosts(ledgerRecords, params.ourAccounts);
@@ -256,10 +377,31 @@ export async function readMarketLedgerFromHedera(params: {
 
   const costsByAsset = { ...fullSummary.costsByAsset };
   const trailingCostsByAsset = { ...trailingSummary.costsByAsset };
-  for (const uc of unloggedCosts) {
+  for (const uc of flows.unloggedCosts) {
     costsByAsset['HBAR'] = (costsByAsset['HBAR'] ?? 0n) + uc.tinybars;
-    trailingCostsByAsset['HBAR'] = (trailingCostsByAsset['HBAR'] ?? 0n) + uc.tinybars;
+    if (uc.inTrailingWindow) {
+      trailingCostsByAsset['HBAR'] = (trailingCostsByAsset['HBAR'] ?? 0n) + uc.tinybars;
+    }
   }
+
+  const outsideRevenueTinybars = fullSummary.revenueByAsset['HBAR'] ?? 0n;
+  const totalCostsTinybars = costsByAsset['HBAR'] ?? 0n;
+  const expectedBalanceTinybars =
+    flows.inflows.capitalTinybars +
+    flows.inflows.internalSelfTestTinybars +
+    flows.inflows.escrowReturnsTinybars +
+    outsideRevenueTinybars -
+    totalCostsTinybars -
+    flows.treasurySweepsTinybars;
+  const differenceTinybars = balanceTinybars - expectedBalanceTinybars;
+
+  const usdEstimate = exchangeRate
+    ? computeLedgerUsdEstimate({
+        revenueByAsset: fullSummary.revenueByAsset,
+        costsByAsset,
+        rate: exchangeRate,
+      })
+    : null;
 
   return {
     network,
@@ -275,7 +417,22 @@ export async function readMarketLedgerFromHedera(params: {
     countedRecords: fullSummary.countedRecords,
     excludedVerificationRecords: fullSummary.excludedVerificationRecords,
     excludedInternalRecords: fullSummary.excludedInternalRecords,
-    unloggedCosts,
+    unloggedCosts: flows.unloggedCosts,
+    capital: flows.inflows,
+    reconciliation: {
+      startingBalanceTinybars: 0n,
+      capitalTinybars: flows.inflows.capitalTinybars,
+      internalSelfTestTinybars: flows.inflows.internalSelfTestTinybars,
+      escrowReturnsTinybars: flows.inflows.escrowReturnsTinybars,
+      outsideRevenueTinybars,
+      costsTinybars: totalCostsTinybars,
+      treasurySweepsTinybars: flows.treasurySweepsTinybars,
+      expectedBalanceTinybars,
+      actualBalanceTinybars: balanceTinybars,
+      differenceTinybars,
+      reconciled: differenceTinybars === 0n,
+    },
+    usdEstimate,
     recentEntries: recentEntries.slice(0, 50),
   };
 }

@@ -16,12 +16,15 @@ import {
   assertNoPiiPayload,
   buildSaleHcsRecord,
   checkAgentBalances,
+  computeLedgerUsdEstimate,
   computePerOrderMaxUsdcUnits,
   findOutboxSequenceInMessages,
+  formatMicroUsd,
   isCountedLedgerRecord,
   provisionHcsTopicsInEnvFile,
   provisionTreasuryAccountInEnvFile,
   summarizeRevenueAndCosts,
+  tinybarsToMicroUsd,
   toMirrorTransactionId,
   usdCentsToTinybars,
   type OutboxRow,
@@ -855,5 +858,33 @@ describe('treasury & HCS topic setup scripts (§4.7)', () => {
       HBAR: 104_000_000n,
       USDC: 100_000n,
     });
+  });
+
+  it('computes USD-equivalent ledger estimates with USDC=$1 and Mirror Node HBAR exchange rate', () => {
+    const rate = {
+      current_rate: {
+        cent_equivalent: 150_000,
+        hbar_equivalent: 30_000,
+        expiration_time: 1800000000,
+      },
+      next_rate: { cent_equivalent: 150_000, hbar_equivalent: 30_000, expiration_time: 1800003600 },
+      timestamp: '1796540000.000000000',
+    };
+    // 150,000 / 30,000 = 5.00 cents/HBAR = $0.05/HBAR
+    expect(tinybarsToMicroUsd(100_000_000n, rate)).toBe(50_000n);
+    expect(tinybarsToMicroUsd(-200_000_000n, rate)).toBe(-100_000n);
+    expect(formatMicroUsd(-500_000n)).toBe('-$0.50');
+    expect(formatMicroUsd(152_000n)).toBe('$0.15');
+
+    const est = computeLedgerUsdEstimate({
+      revenueByAsset: { HBAR: 100_000_000n, USDC: 100_000n }, // $0.05 + $0.10 = $0.15
+      costsByAsset: { HBAR: 1_200_000_000n }, // 12 HBAR * $0.05 = $0.60
+      rate,
+    });
+    expect(est.isEstimate).toBe(true);
+    expect(est.hbarPriceUsd).toBe('0.0500');
+    expect(est.outsideRevenueUsd).toBe('$0.15');
+    expect(est.costsUsd).toBe('$0.60');
+    expect(est.netUsd).toBe('-$0.45');
   });
 });

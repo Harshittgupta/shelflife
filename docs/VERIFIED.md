@@ -342,3 +342,16 @@ Executed on `2026-12-05` via `pnpm hedera:escrow-verify --asset=HBAR` from buyer
   - **Outside HBAR revenue (`104,000,000` tinybars = `1.04 HBAR`):**
     - `0.0.7162784-1796538786-176476998` (`seq 4`, payer `0.0.11644776` — external account not in `OUR_ACCOUNTS`, `104,000,000` tinybars HBAR).
 - **Result:** ENS `shelflife.revenue.hbar-tinybars = "104000000"` and `shelflife.revenue.usdc-units = "100000"` accurately exclude `0.0.11747967` and match live outside Hedera revenue.
+
+### Full Mirror Node Capital, Cost & Balance Reconciliation (`0.0.11747969`, 270 txs)
+
+- **Capital from Our Accounts (`2,000,000,000` tinybars = `20.00 HBAR`):**
+  - Initial Seed (`0.0.11733219` -> `0.0.11747969`, `CRYPTOCREATEACCOUNT`): `0.0.11733219-1796485710-311641791` (`500,000,000` tinybars = `5.00 HBAR`) — [HashScan](https://hashscan.io/testnet/transaction/0.0.11733219-1796485710-311641791)
+  - Operator Top-Up (`0.0.11733219` -> `0.0.11747969`, `CRYPTOTRANSFER`): `0.0.11733219-1796496046-991135564` (`1,500,000,000` tinybars = `15.00 HBAR`) — [HashScan](https://hashscan.io/testnet/transaction/0.0.11733219-1796496046-991135564)
+- **Internal Excluded x402 Self-Test (`94,000,000` tinybars = `0.94 HBAR`):**
+  - `0.0.7162784-1796533847-680819947` from `0.0.11747967`
+- **Escrow Fee Returns (`233,972` tinybars = `0.00233972 HBAR`):**
+  - Escrow `0.0.11749999` release fee (`116,986` tinybars): `0.0.11747969-1796495874-591441047` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796495874-591441047)
+  - Escrow `0.0.11750040` release fee (`116,986` tinybars): `0.0.11747969-1796496086-232643609` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11747969-1796496086-232643609)
+- **Full Mirror Node Costs (`1,228,405,220` tinybars = `12.28405220 HBAR`):** `1,227,742,959` successful tx debits + `662,261` failed `INSUFFICIENT_PAYER_BALANCE` `TOKENASSOCIATE` (`0.0.11747969-1796495897-011500290`). *(Previous 1.71 HBAR figure came from 100-tx / 200-HCS-message pagination truncation; raised to 2,500 records).*
+- **Equation Check:** `0 + 2,000,000,000 + 94,000,000 + 233,972 + 104,000,000 − 1,228,405,220 = 969,828,752` tinybars === current balance (`9.69828752 HBAR`), **difference = `0`**.
